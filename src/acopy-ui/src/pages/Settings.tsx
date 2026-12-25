@@ -30,6 +30,7 @@ export default function Settings() {
       timeZone: s.timeZone, webhookUrl: s.webhookUrl, notifyOnSuccess: s.notifyOnSuccess,
       telegramToken: tgToken || null, clearTelegramToken: tgClear,
       telegramChatId: s.telegramChatId, telegramThreadId: s.telegramThreadId, telegramApiUrl: s.telegramApiUrl,
+      maxMbPerSecond: s.maxMbPerSecond, pauseWhenBusy: s.pauseWhenBusy, catchUpMissed: s.catchUpMissed,
     })
     setS(saved)
     setTgToken('')
@@ -72,6 +73,25 @@ export default function Settings() {
           <datalist id="tz-list">{zones.map(z => <option key={z} value={z} />)}</datalist>
           <span className="hint">Defaults to the container’s <code>TZ</code> variable.</span>
         </label>
+        <ToggleField checked={s.catchUpMissed} onChange={v => setS({ ...s, catchUpMissed: v })}
+                     label="Run missed backups after a restart"
+                     hint="A backup that was due while ACopy was down runs once, two minutes after it starts. One that was cut short is not repeated." />
+      </div>
+
+      <div className="card">
+        <h2>Load on the host</h2>
+        <label>
+          Speed limit (MB per second)
+          <input type="number" min={0} value={s.maxMbPerSecond || ''} placeholder="no limit"
+                 onChange={e => setS({ ...s, maxMbPerSecond: Number(e.target.value) || 0 })} />
+          <span className="hint">
+            How fast dumps are read, before compression. The dump tool waits, and so does the database. Each database can have its own limit.
+            Engines that write a file first (Redis, SQL Server, SQLite) are only limited while that file is read.
+          </span>
+        </label>
+        <ToggleField checked={s.pauseWhenBusy} onChange={v => setS({ ...s, pauseWhenBusy: v })}
+                     label="Pause while the host is struggling"
+                     hint="Holds a dump back while the host is almost out of memory or its disk cannot keep up, then continues." />
       </div>
 
       <div className="card">

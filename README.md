@@ -24,6 +24,10 @@ Point it at a database from the web UI — or just put a label on the database c
   (`app_20261019-030000.sql.gz`) *or* rolling slots (`app.0.sql.gz` → `app.1…` → back to `0`).
 - **Safe writes:** dumps go to a temp file named `.syncthing.acopy-….tmp` (Syncthing never syncs those) and
   are renamed atomically when complete. A failed run never touches existing copies.
+- **Easy on the host:** an optional speed limit, a pause while the host runs out of memory or its disk is
+  saturated, one job at a time, low CPU and disk priority. Cancelled dumps are stopped inside the container too.
+- **Restore checks:** loads a backup into a throwaway container of the same image to prove that it restores.
+- Alerts for overdue backups and a full backup disk; backups missed while ACopy was down are caught up.
 - Notifications via webhook (Discord / Slack / Mattermost / JSON) and **Telegram**. SHA-256 of every file,
   run history with tool output, downloads, connection tests. One container, one SQLite file for state.
 
@@ -85,7 +89,8 @@ Docker access is optional. Without it, only *network* mode works and labels are 
   (ACopy execs into containers), and `:ro` on the mount does not limit the API.
 - **TCP / socket proxy:** set `ACOPY_Docker__Host=tcp://docker-proxy:2375` (or the standard `DOCKER_HOST`).
   With [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) enable
-  `CONTAINERS=1 EXEC=1 POST=1` (exec and the archive upload used by restores need POST/PUT).
+  `CONTAINERS=1 EXEC=1 POST=1` (exec, the archive upload used by restores, and the throwaway containers of restore
+  checks need POST/PUT/DELETE).
   For TLS (`tcp://host:2376`) set `ACOPY_Docker__Tls=true` and mount `ca.pem`, `cert.pem`, `key.pem` into
   the folder named by `ACOPY_Docker__CertPath` (or `DOCKER_CERT_PATH`).
 
@@ -115,6 +120,8 @@ Docker access is optional. Without it, only *network* mode works and labels are 
 | `acopy.extension` | — | `custom`: output file extension |
 | `acopy.folder` | name | Sub-folder under `/backups` |
 | `acopy.timeout` | `120` | Minutes before a run is killed |
+| `acopy.max_mb_per_second` | global setting | Speed limit in MB of uncompressed dump per second; `0` = none |
+| `acopy.verify_days` | — | Check that a backup restores every this many days (see [Restore checks](#restore-checks)) |
 | `acopy.jobs.<job>.<key>` | — | Several jobs on one container (see below) |
 
 **Several targets per container.** `acopy.database: "app,analytics"` creates `<name>-app` and
@@ -162,6 +169,48 @@ a restore can itself be undone. You confirm by typing the database name.
 Restores replace data in place: single-database PostgreSQL dumps use `--clean --if-exists`, MySQL dumps
 drop and recreate tables, MongoDB uses `--drop`. Applications may see errors while a restore runs; for
 whole-cluster PostgreSQL dumps, stop them first.
+
+### Restore checks
+
+**🧪** next to a backup — or *Check that backups restore* in the editor / `acopy.verify_days`, after a scheduled
+backup — checks the file's SHA-256 and loads it into a **throwaway container** created from the database container's own
+image. It has no network and no mounts, its own random password and a memory limit
+(`ACOPY_Backup__VerifyMemoryMb`), and is removed afterwards; the real database is not touched. A failed check is
+reported like a failed backup.
+
+- Works for PostgreSQL, MySQL / MariaDB, MongoDB and Redis / Valkey in either mode, as long as the database's
+  container is picked. SQLite files get an integrity check inside ACopy. SQL Server and custom commands are not covered.
+- Needs free disk space of about three times the uncompressed dump, and free memory: a check does not start on a
+  host that is short of either.
+- PostgreSQL: roles missing from a single-database dump are ignored, any other error fails the check. Extensions that need
+  server settings (`shared_preload_libraries`) are only there if the image sets them up itself.
+
+## Small hosts and large databases
+
+A dump makes the database read everything it stores, and the database — not the dump tool — does that work at its
+normal priority. On a small VM this can use up memory or saturate the disk until nothing responds. What helps, most
+effective first:
+
+1. **Limit the database's memory.** A container without `mem_limit` can take all of the host's. MongoDB in particular
+   sizes its cache from the host's memory (about half of it) and a backup fills it:
+
+   ```yaml
+   services:
+     mongo:
+       image: mongo:7
+       mem_limit: 1g
+       command: ["--wiredTigerCacheSizeGB", "0.25"]
+   ```
+
+   Choose the limit from what the database needs in normal use; one that is too small gets it killed.
+2. **Set a speed limit** — Settings → *Load on the host*, per database, or `acopy.max_mb_per_second`. ACopy reads the
+   dump slowly, so the tool and the database wait. Start with 10–20 MB/s and raise the timeout to match (20 MB/s is about
+   70 GB per hour). Engines that write a file first (Redis, SQL Server, SQLite) are only limited while it is read.
+3. **Leave *Pause while the host is struggling* on.** A dump waits while less than 8 % of the host's memory is available,
+   or memory or disk pressure is high, for up to 10 minutes per run; after that it continues at 5 MB/s.
+
+Every run log shows the host's memory and pressure at the start and at the worst moment. While a dump runs, ACopy also
+writes its state to the container log and the run every 30 seconds, so after a freeze you can see what led up to it.
 
 ## Encryption
 
@@ -301,7 +350,13 @@ Everything in `appsettings.json` can be overridden with `ACOPY_`-prefixed enviro
 | `ACOPY_Docker__Tls` / `ACOPY_Docker__CertPath` | `false` / `DOCKER_CERT_PATH` | TLS for tcp hosts |
 | `ACOPY_Docker__LabelPrefix` | `acopy` | Label namespace |
 | `ACOPY_Docker__ScanSeconds` | `60` | Label re-scan interval |
-| `ACOPY_Backup__MaxParallel` | `2` | Jobs running at the same time |
+| `ACOPY_Backup__MaxParallel` | `1` | Jobs running at the same time |
+| `ACOPY_Backup__MaxMbPerSecond` | `0` | Speed limit for dumps until one is saved in Settings (`0` = none) |
+| `ACOPY_Backup__MinFreeMemoryPercent` | `8` | Pause dumps while less of the host's memory is available (`0` = off) |
+| `ACOPY_Backup__MaxMemoryPressure` / `ACOPY_Backup__MaxDiskPressure` | `20` / `80` | … or while the kernel's pressure (`full avg10` in `/proc/pressure`, percent) is higher (`0` = off) |
+| `ACOPY_Backup__MaxPauseMinutes` | `10` | Total pause per run; after that a dump on a busy host is only slowed to 5 MB/s |
+| `ACOPY_Backup__CatchUpDelaySeconds` | `120` | Wait after start-up before running missed backups |
+| `ACOPY_Backup__VerifyMemoryMb` | `768` | Memory limit of the throwaway container for restore checks |
 | `ACOPY_Backup__HistoryPerTarget` | `200` | Run-history rows kept per database (rows of files still on disk are kept) |
 | `ACOPY_Backup__SyncEveryMb` | `32` | Force backup files to disk every N MB written, so a large backup cannot pile up unwritten data that stalls the host when flushed (`0` = off) |
 | `ACOPY_Telegram__ApiUrl` | `https://api.telegram.org` | Bot API server for Telegram destinations and notifications that leave the URL blank (e.g. `http://telegram-bot-api:8081`) |
@@ -311,7 +366,7 @@ Everything in `appsettings.json` can be overridden with `ACOPY_`-prefixed enviro
 | `UMASK` | `022` | File-creation mask |
 | `NICE` | `10` | CPU priority of ACopy and the dumps it runs — in Docker-exec mode inside the database container too, when it has `nice`/`ionice` (disk priority is lowered as well); `0` = normal priority |
 
-Webhook, Telegram, "notify on success" and the time zone are set in the UI (Settings).
+Webhook, Telegram, "notify on success", the time zone, the speed limit, pausing and catching up are set in the UI (Settings).
 
 ## Development
 

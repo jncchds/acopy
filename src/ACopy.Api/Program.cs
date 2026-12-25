@@ -45,6 +45,7 @@ builder.Services.AddSingleton<SystemInfo>();
 builder.Services.AddSingleton<LabelDiscovery>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<LabelDiscovery>());
 builder.Services.AddHostedService<Scheduler>();
+builder.Services.AddHostedService<HealthMonitor>();
 
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(o =>
@@ -106,5 +107,9 @@ api.MapFallback(() => Results.NotFound());
 
 // SPA: every non-API route serves index.html
 app.MapFallbackToFile("index.html");
+
+// Dumps running inside database containers would outlive ACopy: stop them while there is still time (docker stop: 10 s)
+var runner = app.Services.GetRequiredService<BackupRunner>();
+app.Lifetime.ApplicationStopping.Register(() => runner.StopAllAsync(TimeSpan.FromSeconds(8)).GetAwaiter().GetResult());
 
 app.Run();

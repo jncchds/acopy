@@ -202,6 +202,7 @@ public static class DumpCommandBuilder
                     CLI=$(command -v redis-cli || command -v valkey-cli || command -v keydb-cli)
                     [ -n "$CLI" ] || { echo "redis-cli not found in the container" >&2; exit 127; }
                     F=/tmp/acopy-$$.rdb
+                    trap 'rm -f "$F"' EXIT; trap 'exit 143' TERM
                     "$CLI" "$@" --rdb "$F" >&2 && cat "$F"; rc=$?; rm -f "$F"; exit $rc
                     """;
                 var args = new List<string>();
@@ -216,6 +217,7 @@ public static class DumpCommandBuilder
                     [ -f "$1" ] || { echo "no such file: $1" >&2; exit 2; }
                     if command -v sqlite3 >/dev/null 2>&1; then
                       F=/tmp/acopy-$$.sqlite
+                      trap 'rm -f "$F"' EXIT; trap 'exit 143' TERM
                       sqlite3 "$1" ".backup '$F'" >&2 && cat "$F"; rc=$?; rm -f "$F"; exit $rc
                     fi
                     echo "sqlite3 not found in the container; copying the file as-is (not guaranteed consistent while it is being written)" >&2
@@ -232,6 +234,7 @@ public static class DumpCommandBuilder
                     [ -n "$S" ] || { echo "sqlcmd not found in the container" >&2; exit 127; }
                     case "$S" in *18*) TRUST=-C ;; *) TRUST= ;; esac
                     F=/tmp/acopy-$$.bak
+                    trap 'rm -f "$F"' EXIT; trap 'exit 143' TERM
                     "$S" -S localhost -U "$1" $TRUST -b -Q "BACKUP DATABASE [$2] TO DISK = N'$F' WITH COPY_ONLY, INIT" >&2 && cat "$F"; rc=$?; rm -f "$F"; exit $rc
                     """;
                 return new() { Argv = ["sh", "-c", script, "sh", c.User ?? "sa", db], Env = PasswordEnv("SQLCMDPASSWORD", c.Password) };

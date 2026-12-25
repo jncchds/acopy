@@ -1,15 +1,17 @@
 using System.Security.Cryptography;
 using ACopy.Api.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace ACopy.Api.Services;
 
 public record AppSettingsDto(
     string TimeZone, string? WebhookUrl, bool NotifyOnSuccess,
-    bool TelegramHasToken, string? TelegramChatId, string? TelegramThreadId, string? TelegramApiUrl);
+    bool TelegramHasToken, string? TelegramChatId, string? TelegramThreadId, string? TelegramApiUrl,
+    int MaxMbPerSecond, bool PauseWhenBusy, bool CatchUpMissed);
 
 /// <summary>Key/value settings in the database, edited from the Settings page.</summary>
-public class SettingsStore(IServiceScopeFactory scopes)
+public class SettingsStore(IServiceScopeFactory scopes, IOptions<BackupOptions> backup)
 {
     public const string KeyTimeZone = "timeZone";
     public const string KeyWebhookUrl = "webhookUrl";
@@ -19,6 +21,10 @@ public class SettingsStore(IServiceScopeFactory scopes)
     public const string KeyTelegramChat = "telegram.chatId";
     public const string KeyTelegramThread = "telegram.threadId";
     public const string KeyTelegramApi = "telegram.apiUrl";
+    public const string KeyMaxMbPerSecond = "backup.maxMbPerSecond";
+    public const string KeyPauseWhenBusy = "backup.pauseWhenBusy"; // on unless "false"
+    public const string KeyCatchUpMissed = "backup.catchUpMissed"; // on unless "false"
+    public const string KeyInstanceId = "instanceId";
 
     private Dictionary<string, string?>? _cache;
     private readonly SemaphoreSlim _lock = new(1, 1);
@@ -52,7 +58,23 @@ public class SettingsStore(IServiceScopeFactory scopes)
         !string.IsNullOrEmpty(await GetAsync(KeyTelegramToken)),
         await GetAsync(KeyTelegramChat),
         await GetAsync(KeyTelegramThread),
-        await GetAsync(KeyTelegramApi));
+        await GetAsync(KeyTelegramApi),
+        await GetMaxMbPerSecondAsync(),
+        await GetAsync(KeyPauseWhenBusy) != "false",
+        await GetAsync(KeyCatchUpMissed) != "false");
+
+    /// <summary>The global speed limit; 0 = none.</summary>
+    public async Task<int> GetMaxMbPerSecondAsync() =>
+        int.TryParse(await GetAsync(KeyMaxMbPerSecond), out var v) ? v : Math.Max(0, backup.Value.MaxMbPerSecond);
+
+    /// <summary>Tells this ACopy's processes and containers apart from another one's on the same Docker host.</summary>
+    public async Task<string> GetInstanceIdAsync()
+    {
+        if (await GetAsync(KeyInstanceId) is { Length: > 0 } id) return id;
+        id = Guid.NewGuid().ToString("N")[..12];
+        await SetAsync(KeyInstanceId, id);
+        return id;
+    }
 
     public async Task<string> GetTimeZoneIdAsync()
     {

@@ -2,6 +2,7 @@
 # destination and a mock Telegram Bot API.
 #   docker compose -f scripts/e2e/docker-compose.e2e.yml up -d --build
 #   node scripts/e2e/e2e.mjs
+#   node scripts/e2e/gentle.mjs     # stopping, pacing, restore checks (restarts ACopy)
 # UI on http://localhost:5006 (password: e2e-password)
 name: acopy-e2e
 
@@ -12,6 +13,9 @@ services:
     environment:
       ACOPY_Auth__Password: e2e-password
       ACOPY_Docker__ScanSeconds: "10"
+      # Small throwaway databases for the restore checks, and no wait before missed backups are caught up
+      ACOPY_Backup__VerifyMemoryMb: "384"
+      ACOPY_Backup__CatchUpDelaySeconds: "5"
       # Default Bot API server for every Telegram URL left blank (the way a self-hosted server is wired in)
       ACOPY_Telegram__ApiUrl: http://mock-telegram:8081
       # … and files go to it through a shared upload folder, seen under a different path on each side
@@ -37,6 +41,7 @@ services:
       acopy.jobs.all.schedule: "*/2 * * * *"
       acopy.jobs.all.keep: "3"
       acopy.jobs.all.naming: "rolling"
+      acopy.jobs.all.verify_days: "1"
       # The cluster dump goes to two people instead of the destination's chat
       acopy.jobs.all.destinations: "tg,s3-dated"
       acopy.jobs.all.telegram_chats: "100, 200"

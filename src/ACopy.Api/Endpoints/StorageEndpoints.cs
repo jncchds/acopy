@@ -26,6 +26,17 @@ public static class StorageEndpoints
             return runId == null ? Results.Problem("This database is busy — wait for the running job to finish.", statusCode: 409) : Results.Ok(new { runId });
         });
 
+        // Checks that a backup restores, in a throwaway container — the real database is not touched
+        api.MapPost("/runs/{id:long}/verify", async (long id, VerifyInput input, AppDbContext db, BackupRunner runner) =>
+        {
+            var source = await db.Runs.Include(r => r.Target).FirstOrDefaultAsync(r => r.Id == id);
+            if (source?.Target == null) return Results.NotFound();
+            if (source.Kind != RunKind.Backup || source.Status != RunStatus.Succeeded) return Results.Problem("Only successful backups can be verified.", statusCode: 400);
+            if (Engines.VerifyPlans.UnsupportedReason(source.Target) is { } reason) return Results.Problem(reason, statusCode: 400);
+            var runId = await runner.StartVerifyAsync(id, new RestoreOptions(false, input.AgeIdentity, input.FromUploadId));
+            return runId == null ? Results.Problem("This database is busy — wait for the running job to finish.", statusCode: 409) : Results.Ok(new { runId });
+        });
+
         api.MapPost("/uploads/{id:long}/retry", async (long id, AppDbContext db, BackupRunner runner, CancellationToken ct) =>
         {
             var u = await db.Uploads.Include(x => x.Run).FirstOrDefaultAsync(x => x.Id == id, ct);

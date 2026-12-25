@@ -40,6 +40,20 @@ export default function Dashboard() {
         </div>
       )}
 
+      {d.overdue.length > 0 && (
+        <div className="callout danger">
+          <strong>Overdue:</strong>{' '}
+          {d.overdue.map((o, i) => (
+            <span key={o.id}>{i > 0 && ', '}<a style={{ cursor: 'pointer' }} onClick={() => nav(`/targets/${o.id}`)}>{o.name}</a> ({o.lastSuccessAt ? `last good backup ${relative(o.lastSuccessAt)}` : 'no good backup yet'})</span>
+          ))}
+        </div>
+      )}
+      {d.diskProblem && (
+        <div className="callout danger">
+          <strong>The backup disk is nearly full:</strong> {formatBytes(d.diskProblem.free)} free, and the next backup of {d.diskProblem.name} needs about {formatBytes(d.diskProblem.needed)}.
+        </div>
+      )}
+
       <div className="stat-grid">
         <div className="stat-tile accent">
           <div className="st-label">Databases</div>
@@ -61,6 +75,17 @@ export default function Dashboard() {
           <div className="st-value">{formatBytes(d.storedBytes)}</div>
           <div className="st-sub">{d.storedFiles} files{d.freeBytes != null ? ` · ${formatBytes(d.freeBytes)} free` : ''}</div>
         </div>
+        {d.host && (
+          <div className="stat-tile">
+            <div className="st-label">Host memory</div>
+            <div className="st-value">{formatBytes(d.host.memAvailable)}</div>
+            <div className="st-sub">
+              available of {formatBytes(d.host.memTotal)}
+              {d.host.memoryPressure != null && ` · pressure ${Math.round(d.host.memoryPressure)} %`}
+              {d.host.diskPressure != null && ` · disk ${Math.round(d.host.diskPressure)} %`}
+            </div>
+          </div>
+        )}
       </div>
 
       {d.upcoming.length > 0 && (

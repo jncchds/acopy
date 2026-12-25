@@ -20,6 +20,7 @@ const EMPTY: TargetInput = {
   passwordEnv: '', databaseName: '', extraArgs: '', customExtension: '', schedule: '0 3 * * *', enabled: true, keep: 7,
   naming: 'Timestamp', compression: 'Gzip', folder: '', timeoutMinutes: 120,
   maxAgeDays: null, encryptionKeyId: null, destinationIds: [], telegramChatIds: '', restoreCommand: '',
+  maxMbPerSecond: null, verifyEveryDays: null,
 }
 
 function fromTarget(t: Target): TargetInput {
@@ -29,6 +30,7 @@ function fromTarget(t: Target): TargetInput {
     extraArgs: t.extraArgs ?? '', customExtension: t.customExtension ?? '', schedule: t.schedule, enabled: t.enabled,
     keep: t.keep, naming: t.naming, compression: t.compression, folder: t.folder, timeoutMinutes: t.timeoutMinutes,
     maxAgeDays: t.maxAgeDays, encryptionKeyId: t.encryptionKeyId, destinationIds: t.destinationIds, telegramChatIds: t.telegramChatIds ?? '', restoreCommand: t.restoreCommand ?? '',
+    maxMbPerSecond: t.maxMbPerSecond, verifyEveryDays: t.verifyEveryDays,
   }
 }
 
@@ -86,6 +88,7 @@ export default function TargetEdit() {
   const [dockerError, setDockerError] = useState('')
   const [hint, setHint] = useState('')
   const [reach, setReach] = useState<NetworkReach | null>(null)
+  const [advice, setAdvice] = useState<string | null>(null)
   const [deleteFiles, setDeleteFiles] = useState(false)
   const [keys, setKeys] = useState<EncKey[]>([])
   const [dests, setDests] = useState<Destination[]>([])
@@ -129,7 +132,7 @@ export default function TargetEdit() {
    */
   const pickContainer = async (name: string, mode: Mode = f.mode) => {
     set('containerName', name)
-    setHint(''); setReach(null)
+    setHint(''); setReach(null); setAdvice(null)
     if (!name) return
     try {
       const d = await api.detect(name)
@@ -157,6 +160,7 @@ export default function TargetEdit() {
         : 'blank user/password fields use these at run time.'}`)
       if (!d.running) setHint(h => (h ? h + ' ' : '') + 'The container is not running.')
       if (network) setReach(n)
+      setAdvice(d.memoryAdvice)
     } catch { /* detection is a convenience */ }
   }
 
@@ -240,6 +244,8 @@ export default function TargetEdit() {
     const names = dests.filter(d => f.destinationIds?.includes(d.id)).map(d => d.name)
     if (names.length) l.push(`${p}.destinations: "${names.join(',')}"`)
     if (f.telegramChatIds?.trim()) l.push(`${p}.telegram_chats: "${f.telegramChatIds.split(',').map(s => s.trim()).filter(Boolean).join(',')}"`)
+    if (f.maxMbPerSecond != null) l.push(`${p}.max_mb_per_second: "${f.maxMbPerSecond}"`)
+    if (f.verifyEveryDays) l.push(`${p}.verify_days: "${f.verifyEveryDays}"`)
     if (f.engine === 'Custom' && f.restoreCommand) l.push(`${p}.restore_command: "${f.restoreCommand.replace(/"/g, '\\"')}"`)
     return l.map(x => `      ${x}`).join('\n')
   }, [f, meta, keys, dests])
@@ -322,6 +328,7 @@ export default function TargetEdit() {
                 {err('containerName')}
               </label>
             )}
+            {advice && f.engine === 'MongoDb' && <div className="callout warn span-2" style={{ marginBottom: '0.9rem' }}>{advice}</div>}
             {f.mode === 'Network' && reach && <ReachCallout reach={reach} host={f.host ?? null}port={f.port ?? info?.defaultPort ?? null} />}
             {f.mode === 'Network' && f.engine !== 'Sqlite' && (
               <>
@@ -470,6 +477,25 @@ export default function TargetEdit() {
               <input type="number" min={1} value={f.timeoutMinutes ?? 120} onChange={e => set('timeoutMinutes', Number(e.target.value))} />
               {err('timeoutMinutes')}
             </label>
+            <label>
+              Speed limit (MB per second)
+              <input type="number" min={0} value={f.maxMbPerSecond ?? ''} placeholder="as in Settings"
+                     onChange={e => set('maxMbPerSecond', e.target.value === '' ? null : Number(e.target.value))} />
+              <span className="hint">Before compression; 0 = no limit</span>
+              {err('maxMbPerSecond')}
+            </label>
+            {f.engine !== 'SqlServer' && f.engine !== 'Custom' && (
+              <label>
+                Check that backups restore (every … days)
+                <input type="number" min={1} value={f.verifyEveryDays ?? ''} placeholder="never"
+                       onChange={e => set('verifyEveryDays', e.target.value ? Number(e.target.value) : null)} />
+                <span className="hint">
+                  {f.engine === 'Sqlite' ? 'After a scheduled backup, runs SQLite’s integrity check on it.'
+                    : 'After a scheduled backup, loads it into a throwaway container of the same image. Needs a container above, memory and disk space.'}
+                </span>
+                {err('verifyEveryDays')}
+              </label>
+            )}
           </div>
           <ToggleField checked={f.enabled} onChange={v => set('enabled', v)} label="Scheduled" hint="Off = only manual backups" />
         </div>

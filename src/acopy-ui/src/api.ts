@@ -23,7 +23,7 @@ export interface Run {
   id: number
   targetId: number
   targetName: string | null
-  kind: 'Backup' | 'Restore'
+  kind: 'Backup' | 'Restore' | 'Verify'
   status: RunStatus
   trigger: 'Schedule' | 'Manual' | 'SafetyBackup'
   sourceRunId: number | null
@@ -31,6 +31,8 @@ export interface Run {
   finishedAt: string | null
   filePath: string | null
   sizeBytes: number | null
+  /** Dump size before compression. */
+  rawBytes: number | null
   sha256: string | null
   slot: number | null
   fileGone: boolean
@@ -38,6 +40,18 @@ export interface Run {
   error: string | null
   log: string | null
   uploads: Upload[]
+}
+
+/** What a run is doing right now. */
+export interface Progress {
+  phase: 'Queued' | 'Dumping' | 'Finishing' | 'Uploading' | 'Restoring' | 'Verifying'
+  bytes: number
+  /** Uncompressed size of the last dump — an estimate for this one. */
+  expectedBytes: number | null
+  bytesPerSecond: number
+  startedAt: string | null
+  /** Why it is paused or slowed down. */
+  note: string | null
 }
 
 export interface Target {
@@ -78,6 +92,13 @@ export interface Target {
   lastSuccessAt: string | null
   storedBytes: number
   storedFiles: number
+  /** MB/s of uncompressed dump; null = global setting, 0 = no limit. */
+  maxMbPerSecond: number | null
+  verifyEveryDays: number | null
+  verifyUnsupported: string | null
+  lastVerifiedAt: string | null
+  overdue: boolean
+  progress: Progress | null
 }
 
 export interface TargetInput {
@@ -106,6 +127,8 @@ export interface TargetInput {
   destinationIds?: number[]
   telegramChatIds?: string | null
   restoreCommand?: string | null
+  maxMbPerSecond?: number | null
+  verifyEveryDays?: number | null
 }
 
 export type KeyKind = 'Passphrase' | 'Age'
@@ -203,6 +226,10 @@ export interface Dashboard {
   storedBytes: number
   storedFiles: number
   freeBytes: number | null
+  overdue: { id: number; name: string; lastSuccessAt: string | null }[]
+  diskProblem: { name: string; needed: number; free: number } | null
+  /** Memory and pressure (percent of the last 10 s) of the Docker host. */
+  host: { memTotal: number; memAvailable: number; memoryPressure: number | null; diskPressure: number | null } | null
   upcoming: { id: number; name: string; engine: Engine; nextRunAt: string }[]
 }
 
@@ -241,6 +268,7 @@ export interface Detected {
   hasPassword: boolean
   database: string | null
   running: boolean
+  memoryAdvice: string | null
   network: NetworkReach
 }
 
@@ -268,6 +296,9 @@ export interface Settings {
   telegramChatId: string | null
   telegramThreadId: string | null
   telegramApiUrl: string | null
+  maxMbPerSecond: number
+  pauseWhenBusy: boolean
+  catchUpMissed: boolean
 }
 export interface SettingsInput {
   timeZone: string
@@ -278,6 +309,9 @@ export interface SettingsInput {
   telegramChatId?: string | null
   telegramThreadId?: string | null
   telegramApiUrl?: string | null
+  maxMbPerSecond?: number
+  pauseWhenBusy?: boolean
+  catchUpMissed?: boolean
 }
 export interface AuthState { disabled: boolean; setupRequired: boolean; authenticated: boolean; passwordFromEnv: boolean }
 
@@ -392,6 +426,9 @@ export const api = {
     request<{ ok: boolean; message: string }>('POST', `/api/destinations/telegram-logout${id ? `?id=${id}` : ''}`, d),
 
   restore: (runId: number, r: RestoreInput) => request<{ runId: number }>('POST', `/api/runs/${runId}/restore`, r),
+  verify: (runId: number, v: { ageIdentity?: string | null; fromUploadId?: number | null }) =>
+    request<{ runId: number }>('POST', `/api/runs/${runId}/verify`, v),
+  advice: (id: number) => request<{ memory: string | null }>('GET', `/api/targets/${id}/advice`),
   retryUpload: (id: number) => request<Upload>('POST', `/api/uploads/${id}/retry`),
   timezones: () => request<string[]>('GET', '/api/timezones'),
 }
@@ -441,6 +478,7 @@ export function targetState(t: Target): 'running' | 'failed' | 'ok' | 'paused' |
   if (t.orphaned) return 'orphaned'
   if (!t.enabled) return 'paused'
   if (!t.lastRun) return 'never'
+  if (t.overdue) return 'failed'
   return t.lastRun.status === 'Succeeded' ? 'ok' : t.lastRun.status === 'Failed' ? 'failed' : 'never'
 }
 

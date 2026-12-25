@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import { api, apiError, describeCron, duration, formatBytes, formatDate, relative, type EncKey, type Run, type Target, type TestResult } from '../api'
-import { RunsTable, StatusPill, TargetStatusPill, useToast } from '../components/Bits'
+import { ProgressCard, RunsTable, StatusPill, TargetStatusPill, useToast } from '../components/Bits'
 import ToggleField from '../components/ToggleField'
 import { useTargets } from '../hooks/useTargets'
 
@@ -37,6 +37,31 @@ export default function TargetOverview() {
     try { setTest(await api.testTarget(targetId)) }
     catch (e) { setTest({ ok: false, message: apiError(e), details: null }) }
     finally { setTesting(false) }
+  }
+
+  const [advice, setAdvice] = useState<string | null>(null)
+  useEffect(() => {
+    setAdvice(null)
+    api.advice(targetId).then(a => setAdvice(a.memory)).catch(() => {})
+  }, [targetId])
+
+  const cancel = async () => {
+    try { await api.cancel(targetId); show('Cancelling…'); await reload() }
+    catch (e) { show(apiError(e), true) }
+  }
+
+  const verify = async (r: Run) => {
+    let identity: string | null = null
+    if ((r.filePath ?? '').endsWith('.age') && t?.verifyUnsupported) {
+      identity = prompt('ACopy has no private key for this file. Paste the age private key — it is used once and not stored.')
+      if (!identity) return
+    }
+    try {
+      const started = await api.verify(r.id, { ageIdentity: identity, fromUploadId: r.fileGone ? r.uploads.find(u => u.canRestore)?.id : null })
+      show('Check started')
+      await reload()
+      setParams({ run: String(started.runId) })
+    } catch (e) { show(apiError(e), true) }
   }
 
   const retry = async (uploadId: number) => {
@@ -76,6 +101,14 @@ export default function TargetOverview() {
         </div>
       )}
 
+      {t.progress && <ProgressCard p={t.progress} onCancel={cancel} />}
+      {t.overdue && (
+        <div className="callout danger">
+          <strong>Overdue.</strong> {t.lastSuccessAt ? <>The last successful backup is from {formatDate(t.lastSuccessAt)}.</> : 'There is no successful backup yet.'}
+        </div>
+      )}
+      {advice && t.engine === 'MongoDb' && <div className="callout warn">{advice}</div>}
+
       <div className="stat-grid">
         <div className="stat-tile">
           <div className="st-label">Schedule</div>
@@ -98,6 +131,11 @@ export default function TargetOverview() {
           <div className="st-label">Stored</div>
           <div className="st-value" style={{ fontSize: '1.05rem' }}>{formatBytes(t.storedBytes)}</div>
           <div className="st-sub mono">/backups/{t.folder}/ · {t.storedFiles} files</div>
+        </div>
+        <div className="stat-tile">
+          <div className="st-label">Restore checked</div>
+          <div className="st-value" style={{ fontSize: '1.05rem' }}>{t.lastVerifiedAt ? relative(t.lastVerifiedAt) : 'never'}</div>
+          <div className="st-sub">{t.verifyEveryDays ? `every ${t.verifyEveryDays} days` : t.verifyUnsupported ? 'not available' : 'only by hand (🧪 below)'}</div>
         </div>
       </div>
 
@@ -157,8 +195,10 @@ export default function TargetOverview() {
       <h3 className="section-title">History</h3>
       {!runs ? <p className="loading">Loading…</p> : (
         <RunsTable runs={runs} onOpen={r => setParams({ run: String(r.id) })} onChanged={load}
-                   onRestore={t.restoreUnsupported || t.orphaned ? undefined : r => setRestoring(r)} />
+                   onRestore={t.restoreUnsupported || t.orphaned ? undefined : r => setRestoring(r)}
+                   onVerify={t.orphaned || (t.verifyUnsupported && !t.verifyUnsupported.includes('private key')) ? undefined : verify} />
       )}
+      {t.verifyUnsupported && <p className="hint" style={{ marginTop: '0.75rem' }}>🧪 {t.verifyUnsupported}</p>}
       {t.restoreUnsupported && <p className="hint" style={{ marginTop: '0.75rem' }}>↺ {t.restoreUnsupported}</p>}
       {toast}
     </div>
