@@ -9,7 +9,8 @@ public record LabelConfig(
     string Key, string Name, Engine Engine, ExecutionMode Mode, string? Host, int? Port, string ContainerName,
     string? User, string? Password, string? PasswordEnv, string? Database, string? Args, string? Extension,
     string Schedule, int Keep, int? MaxAgeDays, NamingMode Naming, Compression Compression, string Folder, int TimeoutMinutes,
-    string? EncryptionKey, IReadOnlyList<string> Destinations, string? RestoreCommand, string? TelegramChats = null)
+    string? EncryptionKey, IReadOnlyList<string> Destinations, string? RestoreCommand, string? TelegramChats = null,
+    int? MaxMbPerSecond = null, int? VerifyEveryDays = null)
 {
     /// <summary>Every key ACopy reads, for the UI's label reference.</summary>
     public static readonly IReadOnlyList<(string Key, string Description)> Keys =
@@ -37,6 +38,8 @@ public record LabelConfig(
         ("extension", "custom: output file extension"),
         ("folder", "Sub-folder under /backups (default: name)"),
         ("timeout", "Timeout in minutes (default: 120)"),
+        ("max_mb_per_second", "Speed limit in MB of uncompressed dump per second; 0 = none (default: the global setting)"),
+        ("verify_days", "Check that a backup restores, in a throwaway container, every this many days (default: never)"),
         ("jobs.<job>.<key>", "Several jobs on one container: each job inherits the keys above and overrides any of them"),
     ];
 
@@ -122,6 +125,8 @@ public record LabelConfig(
             };
             int? port = int.TryParse(L("port"), out var p) ? p : null;
             var timeout = int.TryParse(L("timeout"), out var t) && t > 0 ? t : 120;
+            int? maxRate = int.TryParse(L("max_mb_per_second"), out var mr) && mr >= 0 ? mr : null;
+            int? verifyDays = int.TryParse(L("verify_days"), out var vd) && vd > 0 ? vd : null;
             var destinations = (L("destinations") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
             var chats = ACopy.Api.Destinations.TelegramClient.ParseChats(L("telegram_chats"));
             if (chats.FirstOrDefault(c => !ACopy.Api.Destinations.TelegramClient.IsValidChat(c)) is { } badChat)
@@ -148,7 +153,7 @@ public record LabelConfig(
                     Schedule: schedule, Keep: keep, MaxAgeDays: maxAge, Naming: naming, Compression: compression,
                     Folder: BackupFiles.SafeFolder(folder), TimeoutMinutes: timeout,
                     EncryptionKey: L("encryption"), Destinations: destinations, RestoreCommand: L("restore_command"),
-                    TelegramChats: telegramChats));
+                    TelegramChats: telegramChats, MaxMbPerSecond: maxRate, VerifyEveryDays: verifyDays));
             }
         }
     }

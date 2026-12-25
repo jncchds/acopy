@@ -409,3 +409,11 @@ h3.section-title { font-size: 0.78rem; font-weight: 700; text-transform: upperca
 /* ── Restore panel ── */
 .restore-card { border-color: var(--warning); }
 .restore-card h2 { color: var(--warning); }
+
+/* ── Live progress of a running job ── */
+.progress-card { margin-bottom: 1.25rem; }
+.progress-line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.75rem; }
+.progress-line .spacer { flex: 1; }
+.progress-track { height: 6px; border-radius: 3px; margin-top: 0.6rem; background: rgb(var(--accent-rgb) / 0.15); overflow: hidden; }
+.progress-fill { height: 100%; background: var(--accent); transition: width 0.5s linear; }
+.progress-card .hint { margin-top: 0.5rem; }

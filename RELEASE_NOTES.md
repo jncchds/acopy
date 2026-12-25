@@ -1,5 +1,32 @@
 # Release notes
 
+## v0.4.0 — 2026-12-25
+
+### Backups that do not bring the host down
+- **Cancelled and timed-out dumps are really stopped.** In Docker-exec mode ACopy only hung up, and Docker let the dump
+  run on inside the container at full speed — next to the following one. Now it is stopped there, also when the output cannot
+  be written, when ACopy shuts down, and (at the next start) after a crash.
+- **Speed limit** in MB per second, for all databases (Settings) and per database (`acopy.max_mb_per_second`). It slows down
+  the database's own reading, which low priority could not. Off by default.
+- **Dumps pause while the host is struggling** — almost out of memory, or with a saturated disk — and continue when it
+  recovers. On by default; see *Load on the host* in Settings.
+- **One job at a time by default** (`ACOPY_Backup__MaxParallel`, was 2).
+- **Memory advice:** a MongoDB container without a memory limit gets a warning with the settings to use.
+- **Evidence:** run logs show the host's memory and pressure, and a running dump records its state every 30 seconds, which
+  survives a freeze.
+- Restores copy the dump into the container without writing a second copy to disk first.
+
+### Restore checks
+- **🧪 Check that a backup restores**, by hand or every N days (`acopy.verify_days`): it is loaded into a throwaway
+  container of the database's own image, without touching the real database.
+
+### Nothing missed
+- **Missed backups are caught up** once, two minutes after ACopy starts (can be turned off). A backup that was cut short is not
+  repeated, so one that froze the host does not do so again right after the reboot.
+- **Alerts** for databases without a recent successful backup and for a backup disk too full for the next one.
+  A backup that cannot fit is not started.
+- **Live progress:** size, speed, an estimate of the share done, and why a dump is paused.
+
 ## v0.3.0 — 2026-10-29
 
 ### Network mode, filled in from a container

@@ -81,13 +81,19 @@ public static class MiscEndpoints
             var dtos = await TargetEndpoints.ToDtos(db, runner, settings, targets);
             var recent = await db.Runs.AsNoTracking().Where(r => r.StartedAt >= since).Select(r => r.Status).ToListAsync();
             long? free = null;
-            try { free = new DriveInfo(Path.GetFullPath(paths.Value.Backups)).AvailableFreeSpace; } catch { }
+            free = HealthMonitor.FreeSpace(paths.Value.Backups);
+            var lastGood = await HealthMonitor.LastGoodAsync(db);
+            var disk = HealthMonitor.DiskProblem(targets.Where(t => t.Enabled && !t.Orphaned)
+                .Select(t => (t.Name, lastGood.TryGetValue(t.Id, out var g) ? g.Size : null)), free);
             return new
             {
                 targets = dtos.Count,
                 enabled = dtos.Count(t => t.Enabled && !t.Orphaned),
                 failing = dtos.Count(t => t.LastRun?.Status == nameof(RunStatus.Failed)),
                 active = dtos.Count(t => t.Active),
+                overdue = dtos.Where(t => t.Overdue).Select(t => new { t.Id, t.Name, t.LastSuccessAt }),
+                diskProblem = disk is { } d ? new { d.Name, d.Needed, d.Free } : null,
+                host = HostLoad.Read(),
                 succeeded24h = recent.Count(s => s == RunStatus.Succeeded),
                 failed24h = recent.Count(s => s == RunStatus.Failed),
                 storedBytes = dtos.Sum(t => t.StoredBytes),
@@ -154,6 +160,7 @@ public static class MiscEndpoints
             {
                 engine = engine?.ToString(), user = creds?.User, hasPassword = creds?.Password != null, database = creds?.Database,
                 c.Running,
+                memoryAdvice = EngineCatalog.MemoryAdvice(engine ?? Engine.Custom, c),
                 network = await NetworkSuggestionAsync(docker, c, engine, ct),
             });
         });
@@ -175,6 +182,8 @@ public static class MiscEndpoints
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["timeZone"] = ["Unknown time zone (use an IANA name like Europe/Berlin)"] });
             if (!string.IsNullOrWhiteSpace(input.WebhookUrl) && !Uri.TryCreate(input.WebhookUrl.Trim(), UriKind.Absolute, out _))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["webhookUrl"] = ["Not a valid URL"] });
+            if (input.MaxMbPerSecond is < 0 or > 100_000)
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["maxMbPerSecond"] = ["Speed limit must be 0–100000 MB/s"] });
             await s.SetAsync(SettingsStore.KeyTimeZone, input.TimeZone.Trim());
             await s.SetAsync(SettingsStore.KeyWebhookUrl, string.IsNullOrWhiteSpace(input.WebhookUrl) ? null : input.WebhookUrl.Trim());
             await s.SetAsync(SettingsStore.KeyNotifyOnSuccess, input.NotifyOnSuccess ? "true" : "false");
@@ -183,6 +192,10 @@ public static class MiscEndpoints
             await s.SetAsync(SettingsStore.KeyTelegramChat, Blank(input.TelegramChatId));
             await s.SetAsync(SettingsStore.KeyTelegramThread, Blank(input.TelegramThreadId));
             await s.SetAsync(SettingsStore.KeyTelegramApi, Blank(input.TelegramApiUrl));
+            // Left out = unchanged
+            if (input.MaxMbPerSecond is { } rate) await s.SetAsync(SettingsStore.KeyMaxMbPerSecond, rate.ToString());
+            if (input.PauseWhenBusy is { } pause) await s.SetAsync(SettingsStore.KeyPauseWhenBusy, pause ? "true" : "false");
+            if (input.CatchUpMissed is { } catchUp) await s.SetAsync(SettingsStore.KeyCatchUpMissed, catchUp ? "true" : "false");
             return Results.Ok(await s.GetPublicAsync());
         });
 

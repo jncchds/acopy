@@ -42,6 +42,8 @@ public enum RunKind
 {
     Backup,
     Restore,
+    /// <summary>A backup file loaded into a throwaway container to prove that it restores.</summary>
+    Verify,
 }
 
 public enum KeyKind
@@ -128,6 +130,10 @@ public class BackupTarget
     /// <summary>Sub-folder under the backups root. Defaults to a slug of the name.</summary>
     public required string Folder { get; set; }
     public int TimeoutMinutes { get; set; } = 120;
+    /// <summary>Speed limit in MB of uncompressed dump per second. Null = the global setting, 0 = no limit.</summary>
+    public int? MaxMbPerSecond { get; set; }
+    /// <summary>After a scheduled backup, check that it restores if the last check is at least this many days old. Null = never.</summary>
+    public int? VerifyEveryDays { get; set; }
 
     /// <summary>Encrypt files with this key (null = plain).</summary>
     public int? EncryptionKeyId { get; set; }
@@ -163,7 +169,7 @@ public class BackupRun
     public BackupTarget? Target { get; set; }
 
     public RunKind Kind { get; set; } = RunKind.Backup;
-    /// <summary>Restore runs: the backup run whose file was restored.</summary>
+    /// <summary>Restore and verify runs: the backup run whose file was used.</summary>
     public long? SourceRunId { get; set; }
     public RunStatus Status { get; set; }
     public RunTrigger Trigger { get; set; }
@@ -173,6 +179,8 @@ public class BackupRun
     /// <summary>Path relative to the backups root.</summary>
     public string? FilePath { get; set; }
     public long? SizeBytes { get; set; }
+    /// <summary>Size of the dump before compression.</summary>
+    public long? RawBytes { get; set; }
     public string? Sha256 { get; set; }
     public int? Slot { get; set; }
     /// <summary>The file has since been rotated out, overwritten, or deleted.</summary>

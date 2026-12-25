@@ -14,7 +14,7 @@ namespace ACopy.Api.Data.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.13");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("ACopy.Api.Data.AppSetting", b =>
                 {
@@ -56,6 +56,9 @@ namespace ACopy.Api.Data.Migrations
 
                     b.Property<string>("Log")
                         .HasColumnType("TEXT");
+
+                    b.Property<long?>("RawBytes")
+                        .HasColumnType("INTEGER");
 
                     b.Property<string>("Sha256")
                         .HasColumnType("TEXT");
@@ -143,6 +146,9 @@ namespace ACopy.Api.Data.Migrations
                     b.Property<int?>("MaxAgeDays")
                         .HasColumnType("INTEGER");
 
+                    b.Property<int?>("MaxMbPerSecond")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Mode")
                         .IsRequired()
                         .HasColumnType("TEXT");
@@ -192,6 +198,9 @@ namespace ACopy.Api.Data.Migrations
 
                     b.Property<string>("Username")
                         .HasColumnType("TEXT");
+
+                    b.Property<int?>("VerifyEveryDays")
+                        .HasColumnType("INTEGER");
 
                     b.HasKey("Id");
 

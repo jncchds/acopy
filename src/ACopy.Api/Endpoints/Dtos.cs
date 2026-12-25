@@ -16,13 +16,21 @@ public record UploadDto(long Id, int DestinationId, string? DestinationName, str
 
 public record RunDto(
     long Id, int TargetId, string? TargetName, string Kind, string Status, string Trigger, long? SourceRunId,
-    DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, string? FilePath, long? SizeBytes, string? Sha256,
+    DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, string? FilePath, long? SizeBytes, long? RawBytes, string? Sha256,
     int? Slot, bool FileGone, int? EncryptionKeyId, string? Error, string? Log, IReadOnlyList<UploadDto> Uploads)
 {
     public static RunDto From(BackupRun r, bool includeLog = true) => new(
         r.Id, r.TargetId, r.Target?.Name, r.Kind.ToString(), r.Status.ToString(), r.Trigger.ToString(), r.SourceRunId,
-        r.StartedAt, r.FinishedAt, r.FilePath, r.SizeBytes, r.Sha256, r.Slot, r.FileGone, r.EncryptionKeyId,
+        r.StartedAt, r.FinishedAt, r.FilePath, r.SizeBytes, r.RawBytes, r.Sha256, r.Slot, r.FileGone, r.EncryptionKeyId,
         r.Error, includeLog ? r.Log : null, r.Uploads.OrderBy(u => u.Id).Select(UploadDto.From).ToList());
+}
+
+/// <param name="Phase">Queued, Dumping, Finishing, Uploading, Restoring or Verifying.</param>
+/// <param name="Note">Why it is paused or slowed down.</param>
+public record ProgressDto(string Phase, long Bytes, long? ExpectedBytes, long BytesPerSecond, DateTimeOffset? StartedAt, string? Note)
+{
+    public static ProgressDto? From(RunProgress? p) =>
+        p == null ? null : new(p.Phase, p.Bytes, p.ExpectedBytes, p.BytesPerSecond, p.StartedAt, p.Note);
 }
 
 public record TargetDto(
@@ -31,15 +39,18 @@ public record TargetDto(
     string Schedule, bool Enabled, int Keep, int? MaxAgeDays, string Naming, string Compression, string Folder, int TimeoutMinutes,
     int? EncryptionKeyId, string? EncryptionKeyName, IReadOnlyList<int> DestinationIds, string? TelegramChatIds, string? RestoreCommand,
     string? RestoreUnsupported, string Source, bool Orphaned, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt,
-    DateTimeOffset? NextRunAt, bool Active, RunDto? LastRun, DateTimeOffset? LastSuccessAt, long StoredBytes, int StoredFiles)
+    DateTimeOffset? NextRunAt, bool Active, RunDto? LastRun, DateTimeOffset? LastSuccessAt, long StoredBytes, int StoredFiles,
+    int? MaxMbPerSecond, int? VerifyEveryDays, string? VerifyUnsupported, DateTimeOffset? LastVerifiedAt, bool Overdue, ProgressDto? Progress)
 {
-    public static TargetDto From(BackupTarget t, DateTimeOffset? next, bool active, RunDto? last, DateTimeOffset? lastOk, long bytes, int files) => new(
+    public static TargetDto From(BackupTarget t, DateTimeOffset? next, bool active, RunDto? last, DateTimeOffset? lastOk, long bytes, int files,
+        string? verifyUnsupported, DateTimeOffset? lastVerified, bool overdue, ProgressDto? progress) => new(
         t.Id, t.Name, t.Engine.ToString(), t.Mode.ToString(), t.Host, t.Port, t.ContainerName,
         t.Username, !string.IsNullOrEmpty(t.PasswordProtected), t.PasswordEnv, t.DatabaseName, t.ExtraArgs, t.CustomExtension,
         t.Schedule, t.Enabled, t.Keep, t.MaxAgeDays, t.Naming.ToString(), t.Compression.ToString(), t.Folder, t.TimeoutMinutes,
         t.EncryptionKeyId, t.EncryptionKey?.Name, t.Destinations.Select(d => d.DestinationId).Order().ToList(), t.TelegramChatIds, t.RestoreCommand,
         RestoreCommandBuilder.UnsupportedReason(t),
-        t.Source.ToString(), t.Orphaned, t.CreatedAt, t.UpdatedAt, next, active, last, lastOk, bytes, files);
+        t.Source.ToString(), t.Orphaned, t.CreatedAt, t.UpdatedAt, next, active, last, lastOk, bytes, files,
+        t.MaxMbPerSecond, t.VerifyEveryDays, verifyUnsupported, lastVerified, overdue, progress);
 }
 
 public record TargetInput(
@@ -47,7 +58,7 @@ public record TargetInput(
     string? Username, string? Password, bool? ClearPassword, string? PasswordEnv, string? DatabaseName, string? ExtraArgs,
     string? CustomExtension, string Schedule, bool Enabled, int Keep, int? MaxAgeDays, NamingMode Naming, Compression Compression,
     string? Folder, int? TimeoutMinutes, int? EncryptionKeyId, List<int>? DestinationIds, string? RestoreCommand,
-    string? TelegramChatIds = null)
+    string? TelegramChatIds = null, int? MaxMbPerSecond = null, int? VerifyEveryDays = null)
 {
     public Dictionary<string, string[]> Validate()
     {
@@ -68,6 +79,8 @@ public record TargetInput(
         else if (Keep == 0 && (Naming == NamingMode.Rolling || MaxAgeDays is null or < 1)) e["keep"] = ["0 (unlimited) needs timestamp naming and a maximum age"];
         if (MaxAgeDays is < 1 or > 36500) e["maxAgeDays"] = ["Maximum age must be 1–36500 days"];
         if (TimeoutMinutes is < 1 or > 24 * 60) e["timeoutMinutes"] = ["Timeout must be 1–1440 minutes"];
+        if (MaxMbPerSecond is < 0 or > 100_000) e["maxMbPerSecond"] = ["Speed limit must be 0–100000 MB/s"];
+        if (VerifyEveryDays is < 1 or > 3650) e["verifyEveryDays"] = ["Must be 1–3650 days"];
         if (CustomExtension != null && CustomExtension.Trim().TrimStart('.').Any(ch => !char.IsAsciiLetterOrDigit(ch) && ch != '.'))
             e["customExtension"] = ["Letters, digits and dots only"];
         if (TelegramClient.ParseChats(TelegramChatIds).FirstOrDefault(c => !TelegramClient.IsValidChat(c)) is { } badChat)
@@ -92,9 +105,12 @@ public record DestinationInput(
 
 public record RestoreInput(bool SafetyBackup, string ConfirmName, string? AgeIdentity, long? FromUploadId);
 
+public record VerifyInput(string? AgeIdentity, long? FromUploadId);
+
 public record SettingsInput(
     string TimeZone, string? WebhookUrl, bool NotifyOnSuccess,
-    string? TelegramToken, bool? ClearTelegramToken, string? TelegramChatId, string? TelegramThreadId, string? TelegramApiUrl);
+    string? TelegramToken, bool? ClearTelegramToken, string? TelegramChatId, string? TelegramThreadId, string? TelegramApiUrl,
+    int? MaxMbPerSecond = null, bool? PauseWhenBusy = null, bool? CatchUpMissed = null);
 public record PasswordInput(string Password);
 public record ChangePasswordInput(string Current, string Password);
 public record EnabledInput(bool Enabled);

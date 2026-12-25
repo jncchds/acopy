@@ -102,6 +102,20 @@ public static class TargetEndpoints
             return t == null ? Results.NotFound() : Results.Ok(await tester.TestAsync(t, ct));
         });
 
+        // Memory advice for the database's container — asked for by its page only, as it needs a Docker call
+        g.MapGet("/{id:int}/advice", async (int id, AppDbContext db, ACopy.Api.Docker.DockerClient docker, CancellationToken ct) =>
+        {
+            var t = await db.Targets.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, ct);
+            if (t == null) return Results.NotFound();
+            string? memory = null;
+            if (docker.Configured && !string.IsNullOrWhiteSpace(t.ContainerName))
+            {
+                try { if (await docker.InspectAsync(t.ContainerName, ct) is { } c) memory = Engines.EngineCatalog.MemoryAdvice(t.Engine, c); }
+                catch (HttpRequestException) { /* only advice */ }
+            }
+            return Results.Ok(new { memory });
+        });
+
         // Test unsaved form values. A blank password on an existing target falls back to the stored one.
         g.MapPost("/test", async (TargetInput input, int? id, AppDbContext db, BackupRunner runner, ConnectionTester tester, CancellationToken ct) =>
         {
@@ -135,6 +149,8 @@ public static class TargetEndpoints
         t.Compression = i.Compression;
         t.Folder = BackupFiles.SafeFolder(string.IsNullOrWhiteSpace(i.Folder) ? t.Name : i.Folder);
         t.TimeoutMinutes = i.TimeoutMinutes ?? 120;
+        t.MaxMbPerSecond = i.MaxMbPerSecond;
+        t.VerifyEveryDays = i.VerifyEveryDays;
         t.MaxAgeDays = t.Naming == NamingMode.Timestamp ? i.MaxAgeDays : null;
         t.EncryptionKeyId = i.EncryptionKeyId;
         t.RestoreCommand = Blank(i.RestoreCommand);
@@ -174,12 +190,19 @@ public static class TargetEndpoints
                 .Select(r => new { r.TargetId, r.SizeBytes }).ToListAsync())
             .GroupBy(r => r.TargetId).ToDictionary(g => g.Key, g => (Bytes: g.Sum(r => r.SizeBytes ?? 0), Files: g.Count()));
 
+        var verified = (await db.Runs.Where(r => ids.Contains(r.TargetId) && r.Status == RunStatus.Succeeded && r.Kind == RunKind.Verify)
+                .Select(r => new { r.TargetId, r.StartedAt }).ToListAsync())
+            .GroupBy(r => r.TargetId).ToDictionary(g => g.Key, g => g.Max(r => r.StartedAt));
+
         return targets.Select(t =>
         {
             var next = t.Enabled && !t.Orphaned ? Scheduler.NextOccurrence(t.Schedule, now, tz) : null;
             var last = lastRuns.TryGetValue(t.Id, out var r) ? RunDto.From(r, includeLog: false) : null;
             var s = stored.TryGetValue(t.Id, out var x) ? x : (0, 0);
-            return TargetDto.From(t, next, runner.IsActive(t.Id), last, lastOk.TryGetValue(t.Id, out var ok) ? ok : null, s.Item1, s.Item2);
+            return TargetDto.From(t, next, runner.IsActive(t.Id), last, lastOk.TryGetValue(t.Id, out var ok) ? ok : null, s.Item1, s.Item2,
+                runner.VerifyUnsupportedReason(t, t.EncryptionKey), verified.TryGetValue(t.Id, out var v) ? v : null,
+                !runner.IsActive(t.Id) && HealthMonitor.IsOverdue(t, lastOk.TryGetValue(t.Id, out var good) ? good : null, now, tz),
+                ProgressDto.From(runner.Progress(t.Id)));
         }).ToList();
     }
 }

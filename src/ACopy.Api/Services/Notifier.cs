@@ -16,7 +16,7 @@ public class Notifier(SettingsStore settings, Secrets secrets, TelegramClient te
         var ok = run.Status == RunStatus.Succeeded && failedUploads.Count == 0;
         if (ok && await settings.GetAsync(SettingsStore.KeyNotifyOnSuccess) != "true") return;
 
-        var what = run.Kind == RunKind.Restore ? "restore" : "backup";
+        var what = run.Kind switch { RunKind.Restore => "restore", RunKind.Verify => "restore check", _ => "backup" };
         string text, html;
         if (run.Status == RunStatus.Succeeded && failedUploads.Count > 0)
         {
@@ -26,10 +26,12 @@ public class Notifier(SettingsStore settings, Secrets secrets, TelegramClient te
         }
         else if (ok)
         {
-            text = run.Kind == RunKind.Restore
+            text = run.Kind == RunKind.Verify ? $"✅ ACopy: {run.FilePath} of {target.Name} restores correctly"
+                : run.Kind == RunKind.Restore
                 ? $"✅ ACopy: {target.Name} restored from {run.FilePath}"
                 : $"✅ ACopy: backup of {target.Name} succeeded ({FormatSize(run.SizeBytes)}) → {run.FilePath}";
-            html = run.Kind == RunKind.Restore
+            html = run.Kind == RunKind.Verify ? $"✅ <b>{E(target.Name)}</b>: backup restores correctly\n<code>{E(run.FilePath ?? "")}</code>"
+                : run.Kind == RunKind.Restore
                 ? $"✅ <b>{E(target.Name)}</b> restored from <code>{E(run.FilePath ?? "")}</code>"
                 : $"✅ <b>{E(target.Name)}</b> backed up · {FormatSize(run.SizeBytes)}\n<code>{E(run.FilePath ?? "")}</code>";
         }
@@ -40,9 +42,10 @@ public class Notifier(SettingsStore settings, Secrets secrets, TelegramClient te
             html = $"❌ <b>{E(target.Name)}</b>: {what} {status}\n{E(run.Error ?? "")}";
         }
 
+        var kind = run.Kind.ToString().ToLowerInvariant();
         var payload = new
         {
-            @event = ok ? $"{what}.succeeded" : run.Status == RunStatus.Succeeded ? "upload.failed" : $"{what}.failed",
+            @event = ok ? $"{kind}.succeeded" : run.Status == RunStatus.Succeeded ? "upload.failed" : $"{kind}.failed",
             text,
             content = text,
             target = new { target.Id, target.Name, engine = target.Engine.ToString() },
@@ -54,6 +57,18 @@ public class Notifier(SettingsStore settings, Secrets secrets, TelegramClient te
             },
         };
 
+        await SendAsync(payload, html);
+    }
+
+    /// <summary>A problem that is not the outcome of a run (an overdue backup, a full disk).</summary>
+    public Task AlertAsync(string @event, string subject, string message)
+    {
+        var text = $"⚠️ ACopy: {subject}: {message}";
+        return SendAsync(new { @event, text, content = text }, $"⚠️ <b>{E(subject)}</b>: {E(message)}");
+    }
+
+    private async Task SendAsync(object payload, string html)
+    {
         var url = await settings.GetAsync(SettingsStore.KeyWebhookUrl);
         if (!string.IsNullOrWhiteSpace(url)) await PostAsync(url, payload);
         if (await TelegramTargetAsync() is { } tg)

@@ -1,4 +1,5 @@
 using ACopy.Api.Data;
+using ACopy.Api.Docker;
 
 namespace ACopy.Api.Engines;
 
@@ -96,6 +97,15 @@ public static class EngineCatalog
             default:
                 return new(null, null, null);
         }
+    }
+
+    /// <summary>What to do about a database container that may use all of the host's memory; null when it has a limit.</summary>
+    public static string? MemoryAdvice(Engine engine, ContainerDetails c)
+    {
+        if (c.MemoryLimit > 0) return null;
+        return engine == Engine.MongoDb
+            ? $"Container '{c.Name}' has no memory limit. MongoDB takes about half of the host's memory for its cache, and a backup fills it — on a small host set mem_limit and --wiredTigerCacheSizeGB (e.g. 1g and 0.25)."
+            : $"Container '{c.Name}' has no memory limit (mem_limit).";
     }
 
     public static string FileExtension(BackupTarget t, KeyKind? encryption = null)

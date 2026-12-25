@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, formatBytes, formatDate, duration, relative, type Run, type RunStatus, type Target } from '../api'
+import { api, formatBytes, formatDate, duration, relative, type Progress, type Run, type RunStatus, type Target } from '../api'
 
 export function StatusPill({ status }: { status: RunStatus | 'Never' | 'Paused' | 'Orphaned' }) {
   const label = status === 'Queued' ? 'Queued' : status
@@ -15,6 +15,7 @@ export function TargetStatusPill({ t }: { t: Target }) {
   if (t.active) return <StatusPill status={t.lastRun?.status === 'Queued' ? 'Queued' : 'Running'} />
   if (t.orphaned) return <StatusPill status="Orphaned" />
   if (!t.enabled) return <StatusPill status="Paused" />
+  if (t.overdue) return <span className="pill pill-failed" title="No successful backup since the last scheduled time">Overdue</span>
   return <StatusPill status={t.lastRun?.status ?? 'Never'} />
 }
 
@@ -24,6 +25,35 @@ export function Toast({ message, error, onDone }: { message: string; error?: boo
     return () => window.clearTimeout(id)
   }, [message, error, onDone])
   return <div className={`toast${error ? ' error' : ''}`}>{error ? '⚠' : '✓'} {message}</div>
+}
+
+const PHASE: Record<Progress['phase'], string> = {
+  Queued: 'Waiting for another job to finish', Dumping: 'Backing up', Finishing: 'Finishing', Uploading: 'Copying off-site',
+  Restoring: 'Restoring', Verifying: 'Checking that the backup restores',
+}
+
+/** Live state of the running job. The share done is an estimate from the size of the last dump. */
+export function ProgressCard({ p, onCancel }: { p: Progress; onCancel: () => void }) {
+  const share = p.phase === 'Dumping' && p.expectedBytes ? Math.min(99, Math.floor(p.bytes / p.expectedBytes * 100)) : null
+  return (
+    <div className="card progress-card">
+      <div className="progress-line">
+        <span className="spinner" />
+        <strong>{PHASE[p.phase]}</strong>
+        {p.bytes > 0 && <span>{formatBytes(p.bytes)}{share != null && <span className="muted"> of about {formatBytes(p.expectedBytes)}</span>}</span>}
+        {p.phase === 'Dumping' && <span className="muted">{formatBytes(p.bytesPerSecond)}/s</span>}
+        {p.startedAt && <span className="muted">started {relative(p.startedAt)}</span>}
+        <span className="spacer" />
+        <button className="btn-ghost btn-sm" onClick={onCancel}>Cancel</button>
+      </div>
+      {share != null && (
+        <div className="progress-track" role="progressbar" aria-valuenow={share} aria-valuemin={0} aria-valuemax={100}>
+          <div className="progress-fill" style={{ width: `${share}%` }} />
+        </div>
+      )}
+      {p.note && <p className="hint">⏸ {p.note}</p>}
+    </div>
+  )
 }
 
 /** Tiny toast state helper: const [toast, show] = useToast(); … {toast} */
@@ -53,12 +83,13 @@ export function UploadBadges({ run }: { run: Run }) {
 }
 
 /** The run history table used on the target page and the Activity page. */
-export function RunsTable({ runs, showTarget, onOpen, onChanged, onRestore }: {
+export function RunsTable({ runs, showTarget, onOpen, onChanged, onRestore, onVerify }: {
   runs: Run[]
   showTarget?: boolean
   onOpen?: (r: Run) => void
   onChanged?: () => void
   onRestore?: (r: Run) => void
+  onVerify?: (r: Run) => void
 }) {
   if (runs.length === 0) return <p className="empty">No backups yet.</p>
   const deleteFile = async (r: Run) => {
@@ -91,10 +122,11 @@ export function RunsTable({ runs, showTarget, onOpen, onChanged, onRestore }: {
               {showTarget && <td>{r.targetName ?? `#${r.targetId}`}</td>}
               <td>
                 {r.kind === 'Restore' && <span className="chip chip-patina" style={{ marginRight: '0.3rem' }}>↺ restore</span>}
+                {r.kind === 'Verify' && <span className="chip chip-patina" style={{ marginRight: '0.3rem' }}>🧪 check</span>}
                 <StatusPill status={r.status} />
               </td>
               <td>
-                {r.kind === 'Restore'
+                {r.kind !== 'Backup'
                   ? <span className="muted">from run #{r.sourceRunId}{r.error && <span className="error-msg"> — {r.error}</span>}</span>
                   : r.filePath
                     ? <>
@@ -104,11 +136,12 @@ export function RunsTable({ runs, showTarget, onOpen, onChanged, onRestore }: {
                       </>
                     : <span className="error-msg">{r.error}</span>}
               </td>
-              <td className="num">{r.kind === 'Restore' ? '' : formatBytes(r.sizeBytes)}</td>
+              <td className="num">{r.kind !== 'Backup' ? '' : formatBytes(r.sizeBytes)}</td>
               <td className="num">{duration(r)}</td>
               <td className="nowrap" onClick={e => e.stopPropagation()}>
                 <span className="entity-card-actions">
                   {onRestore && restorable(r) && <button className="btn-icon" onClick={() => onRestore(r)} title="Restore this backup">↺</button>}
+                  {onVerify && restorable(r) && <button className="btn-icon" onClick={() => onVerify(r)} title="Check that this backup restores, in a throwaway container">🧪</button>}
                   {r.kind === 'Backup' && r.filePath && !r.fileGone && (
                     <>
                       <a className="btn-icon" href={api.downloadUrl(r.id)} title="Download">⬇</a>

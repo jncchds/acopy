@@ -28,14 +28,16 @@ containers. The user-facing description is [README.md](README.md) (it is also th
 src/ACopy.Api/
   Data/        EF Core entities (BackupTarget, BackupRun, AppSetting), context, migrations
   Engines/     EngineCatalog (per-engine facts, image detection, env credentials),
-               DumpCommandBuilder and RestoreCommandBuilder (argv/env for network and docker-exec modes)
+               DumpCommandBuilder and RestoreCommandBuilder (argv/env for network and docker-exec modes),
+               VerifyPlans (loading a backup into a throwaway container)
   Destinations/ RcloneCatalog (backend forms), DestinationService (upload, remote retention, download, test),
                TelegramClient (Bot API: messages, documents, deletion)
   Docker/      DockerClient (raw Engine API over a unix socket or tcp/TLS: list, inspect, exec + demux,
                archive upload), LabelConfig (labels, jobs, database lists), LabelDiscovery (sync into targets)
   Services/    BackupRunner (backup: dump → compress → encrypt → atomic rename → retention → uploads;
                restore: fetch → decrypt → decompress → load; history), Encryption (OpenSSL format, age),
-               Scheduler (cron via Cronos), BackupFiles (naming/retention, pure),
+               Pacing (speed limit, pausing; RunProgress), HostLoad (/proc memory + pressure), HealthMonitor
+               (overdue + disk alerts), Scheduler (cron via Cronos, catch-up), BackupFiles (naming/retention, pure),
                ConnectionTester, Notifier (webhook), SettingsStore (+ password hashing)
   Endpoints/   Minimal-API endpoint groups and DTOs
 src/ACopy.Tests/ xUnit tests (naming, retention, labels/jobs, dump + restore commands, encryption, demux)
@@ -46,6 +48,9 @@ scripts/e2e/     docker-compose.e2e.yml + e2e.mjs (+ mock-telegram.mjs) — real
 
 ## Conventions
 
+- Docker does not stop an exec when its client disconnects. Run commands in containers through
+  `DockerClient.ExecAsync`, which tags them (`ACOPY_EXEC` in their environment) and stops them when it is cancelled.
+- Throwaway containers carry the `acopy-temporary` label; `RemoveTemporaryAsync` removes only those with its own tag.
 - **UI** follows the shared portable design system (one global `index.css`, token-only colours,
   single context-aware left rail, emoji icons, `.btn-primary` opt-in buttons). ACopy's palette is
   **Copper & Patina**: copper accent (`--accent`, washes via `rgb(var(--accent-rgb) / α)`) on
@@ -62,6 +67,7 @@ scripts/e2e/     docker-compose.e2e.yml + e2e.mjs (+ mock-telegram.mjs) — real
 ```bash
 docker compose -f scripts/e2e/docker-compose.e2e.yml up -d --build
 node scripts/e2e/e2e.mjs        # UI: http://localhost:5006, password e2e-password
+node scripts/e2e/gentle.mjs     # after e2e.mjs: stopping dumps, speed limit, restore checks (restarts ACopy)
 docker compose -f scripts/e2e/docker-compose.e2e.yml down -v
 ```
 

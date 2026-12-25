@@ -38,7 +38,14 @@ public class BackupRunner
     private readonly BackupOptions _opt;
     private readonly ILogger<BackupRunner> _log;
     private readonly SemaphoreSlim _parallel;
-    private readonly ConcurrentDictionary<int, (long RunId, CancellationTokenSource Cts)> _active = new();
+    private readonly ConcurrentDictionary<int, ActiveRun> _active = new();
+    private volatile bool _stopping;
+
+    private sealed class ActiveRun
+    {
+        public CancellationTokenSource Cts { get; } = new();
+        public RunProgress Progress { get; } = new();
+    }
 
     public BackupRunner(
         IServiceScopeFactory scopes, DockerClient docker, IDataProtectionProvider dp, Secrets secrets, SettingsStore settings,
@@ -62,6 +69,33 @@ public class BackupRunner
 
     public bool IsActive(int targetId) => _active.ContainsKey(targetId);
 
+    /// <summary>What the target's current run is doing; null when it has none.</summary>
+    public RunProgress? Progress(int targetId) => _active.TryGetValue(targetId, out var a) ? a.Progress : null;
+
+    /// <summary>ACopy is shutting down: cancel every run and give them a moment to stop their tools.</summary>
+    public async Task StopAllAsync(TimeSpan wait)
+    {
+        _stopping = true;
+        foreach (var a in _active.Values)
+            try { a.Cts.Cancel(); } catch (ObjectDisposedException) { /* just finished */ }
+        var sw = Stopwatch.StartNew();
+        while (!_active.IsEmpty && sw.Elapsed < wait) await Task.Delay(100);
+    }
+
+    private const string StoppedMessage = "Interrupted: ACopy was stopped";
+
+    /// <summary>Sets a failed run's status and error from what ended it.</summary>
+    private void SetFailure(BackupRun run, Exception e, bool cancelled, string timedOut)
+    {
+        run.Status = cancelled && !_stopping ? RunStatus.Cancelled : RunStatus.Failed;
+        run.Error = cancelled ? _stopping ? StoppedMessage : "Cancelled"
+            : e is OperationCanceledException ? timedOut
+            : e.Message;
+    }
+
+    /// <summary>Marks a run's processes and containers, so that they can be found after a crash. Ends in a dot: 1. is no prefix of 12.</summary>
+    private async Task<string> RunTagAsync(long runId) => $"{await _settings.GetInstanceIdAsync()}-{runId}.";
+
     public bool Cancel(int targetId)
     {
         if (!_active.TryGetValue(targetId, out var a)) return false;
@@ -83,7 +117,11 @@ public class BackupRunner
     /// <summary>Queue a backup. Returns the run id, or null when the target already has a run in flight.</summary>
     public Task<long?> StartAsync(int targetId, RunTrigger trigger) =>
         StartCoreAsync(targetId, new BackupRun { TargetId = targetId, Kind = RunKind.Backup, Trigger = trigger },
-            (runId, ct) => RunBackupCoreAsync(targetId, runId, ct));
+            async (runId, ct) =>
+            {
+                await RunBackupCoreAsync(targetId, runId, ct);
+                if (trigger == RunTrigger.Schedule) await VerifyIfDueAsync(targetId, runId, ct);
+            });
 
     /// <summary>Queue a restore of <paramref name="sourceRunId"/>'s file. Null when the target is busy.</summary>
     public async Task<long?> StartRestoreAsync(long sourceRunId, RestoreOptions options)
@@ -126,24 +164,23 @@ public class BackupRunner
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         if (!await db.Targets.AnyAsync(t => t.Id == targetId)) throw new KeyNotFoundException();
 
-        var cts = new CancellationTokenSource();
-        if (!_active.TryAdd(targetId, (0, cts))) { cts.Dispose(); return null; }
+        var active = new ActiveRun();
+        if (_stopping || !_active.TryAdd(targetId, active)) { active.Cts.Dispose(); return null; }
         try
         {
             run.Status = RunStatus.Queued;
             run.StartedAt = DateTimeOffset.UtcNow;
             db.Runs.Add(run);
             await db.SaveChangesAsync();
-            _active[targetId] = (run.Id, cts);
         }
         catch
         {
             _active.TryRemove(targetId, out _);
-            cts.Dispose();
+            active.Cts.Dispose();
             throw;
         }
 
-        _ = Task.Run(() => ExecuteAsync(targetId, run.Id, cts, work));
+        _ = Task.Run(() => ExecuteAsync(targetId, run.Id, active.Cts, work));
         return run.Id;
     }
 
@@ -157,7 +194,7 @@ public class BackupRunner
         }
         catch (OperationCanceledException)
         {
-            await FinishAsync(runId, RunStatus.Cancelled, "Cancelled before it started", null);
+            await FinishAsync(runId, _stopping ? RunStatus.Failed : RunStatus.Cancelled, _stopping ? StoppedMessage : "Cancelled before it started", null);
         }
         catch (Exception e)
         {
@@ -204,16 +241,36 @@ public class BackupRunner
         var tempPath = Path.Combine(folder, BackupFiles.TempName(fileName));
         var workDir = WorkDir();
 
+        var progress = Progress(targetId) ?? new RunProgress();
+        progress.Reset();
+        var previous = await db.Runs.AsNoTracking()
+            .Where(r => r.TargetId == targetId && r.Kind == RunKind.Backup && r.Status == RunStatus.Succeeded)
+            .OrderByDescending(r => r.Id).Select(r => new { r.SizeBytes, r.RawBytes }).FirstOrDefaultAsync(CancellationToken.None);
+        progress.ExpectedBytes = previous?.RawBytes;
+        progress.StartedAt = run.StartedAt;
+        progress.Phase = "Dumping";
+        var limit = (target.MaxMbPerSecond ?? await _settings.GetMaxMbPerSecondAsync()) * 1024L * 1024;
+        var pacer = new Pacer(limit, _opt, await _settings.GetAsync(SettingsStore.KeyPauseWhenBusy) != "false", progress);
+        var tag = await RunTagAsync(runId);
+
+        using var reporting = new CancellationTokenSource();
+        var reporter = ReportAsync(target.Name, runId, progress, pacer, reporting.Token);
+
         DumpCommand? cmd = null;
         var succeeded = false;
         try
         {
+            if (previous?.SizeBytes is { } size && HealthMonitor.FreeSpace(folder) is { } free && free < size)
+                throw new InvalidOperationException(
+                    $"Not enough disk space: {Notifier.FormatSize(free)} free, and the last backup took {Notifier.FormatSize(size)}. Free some space, or keep fewer copies");
+
             var (creds, containerId) = await ResolveAsync(target, log, ct);
             cmd = DumpCommandBuilder.Build(target, creds, workDir);
 
             // Dump → compress → encrypt into the temp file; returns the uncompressed size
             async Task<long> WriteDumpAsync(DumpCommand dump)
             {
+                progress.Reset();
                 AgeProcess? age = null;
                 try
                 {
@@ -238,9 +295,9 @@ public class BackupRunner
                         await using (var compressed = Compress(encrypted, target.Compression))
                         await using (var synced = new SyncingStream(compressed, tempPath, SyncEveryBytes))
                         {
-                            var counting = new CountingStream(synced);
+                            var counting = new PacedStream(synced, pacer, progress);
                             if (dump.SqliteSourcePath != null) await SqliteBackupAsync(dump.SqliteSourcePath, workDir, counting, ct);
-                            else if (target.Mode == ExecutionMode.DockerExec) await ExecInContainerAsync(containerId!, dump, counting, log, ct);
+                            else if (target.Mode == ExecutionMode.DockerExec) await ExecInContainerAsync(containerId!, dump, counting, log, tag, ct);
                             else await RunProcessAsync(dump, counting, log, ct);
                             written = counting.Written;
                         }
@@ -265,6 +322,9 @@ public class BackupRunner
             }
 
             if (rawBytes == 0) throw new InvalidOperationException("The dump produced no output");
+            progress.Phase = "Finishing";
+            progress.Note = null;
+            run.RawBytes = rawBytes;
             if (key != null) log.AppendLine($"encrypted with key '{key.Name}' ({key.Kind})");
 
             File.Move(tempPath, finalPath, overwrite: true);
@@ -299,10 +359,7 @@ public class BackupRunner
         catch (Exception e)
         {
             TryDelete(tempPath);
-            run.Status = cancel.IsCancellationRequested ? RunStatus.Cancelled : RunStatus.Failed;
-            run.Error = cancel.IsCancellationRequested ? "Cancelled"
-                : e is OperationCanceledException ? $"Timed out after {target.TimeoutMinutes} min"
-                : e.Message;
+            SetFailure(run, e, cancel.IsCancellationRequested, $"Timed out after {target.TimeoutMinutes} min");
             if (e is not InvalidOperationException and not OperationCanceledException) _log.LogWarning(e, "Backup of {Target} failed", target.Name);
         }
         finally
@@ -312,11 +369,16 @@ public class BackupRunner
                 foreach (var f in cmd.TempFiles.Keys) TryDelete(f);
                 if (cmd.OutputFile != null) TryDelete(cmd.OutputFile);
             }
+            await reporting.CancelAsync();
+            await reporter;
+            foreach (var line in pacer.Summary()) log.AppendLine(line);
         }
 
         run.FinishedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(CancellationToken.None);
 
+        progress.Phase = "Uploading";
+        progress.Note = null;
         if (succeeded) await UploadAsync(db, target, run, finalPath, folderRel, fileName, log, ct);
 
         run.Log = Truncate(log.ToString());
@@ -356,6 +418,30 @@ public class BackupRunner
                 catch (Exception e) { log.AppendLine($"{d.Name}: retention failed: {e.Message}"); }
             }
         }
+    }
+
+    /// <summary>
+    /// Every 30 seconds, writes the state of a running dump to the container log and into the run's row. If the host
+    /// freezes, both still show what the last half minute before it looked like.
+    /// </summary>
+    private async Task ReportAsync(string name, long runId, RunProgress progress, Pacer pacer, CancellationToken stop)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+            while (await timer.WaitForNextTickAsync(stop))
+            {
+                var line = $"{progress.Phase.ToLowerInvariant()}: {Notifier.FormatSize(progress.Bytes)} read, {Notifier.FormatSize(progress.BytesPerSecond)}/s"
+                    + ((HostLoad.Read() ?? pacer.Last) is { } s ? $"; {s}" : "") + (progress.Note is { } note ? $"; {note}" : "");
+                _log.LogInformation("Backup of {Name} (run {RunId}) {Line}", name, runId, line);
+                var saved = $"last report, {DateTimeOffset.UtcNow:u}: {line}";
+                using var scope = _scopes.CreateScope();
+                await scope.ServiceProvider.GetRequiredService<AppDbContext>().Runs.Where(r => r.Id == runId)
+                    .ExecuteUpdateAsync(u => u.SetProperty(r => r.Log, saved), CancellationToken.None);
+            }
+        }
+        catch (OperationCanceledException) { /* the dump is over */ }
+        catch (Exception e) { _log.LogWarning(e, "Could not record the progress of run {RunId}", runId); }
     }
 
     /// <summary>Re-sends one failed (or deleted) upload of an existing local file.</summary>
@@ -406,6 +492,8 @@ public class BackupRunner
         timeout.CancelAfter(TimeSpan.FromMinutes(Math.Max(1, target.TimeoutMinutes) * 2));
         var ct = timeout.Token;
 
+        if (Progress(target.Id) is { } progress) { progress.Reset(); progress.StartedAt = run.StartedAt; progress.ExpectedBytes = null; progress.Phase = "Restoring"; }
+
         var log = new StringBuilder();
         var workDir = WorkDir();
         var scratch = new List<string>();
@@ -417,18 +505,7 @@ public class BackupRunner
             if (RestoreCommandBuilder.UnsupportedReason(target) is { } reason) throw new InvalidOperationException(reason);
 
             // 1. Get the file — local copy, or download a remote one
-            string sourceFile;
-            var local = source.FilePath == null ? null : Path.Combine(_paths.Backups, source.FilePath);
-            if (options.FromUploadId is { } uploadId)
-            {
-                var upload = await db.Uploads.Include(u => u.Destination).FirstAsync(u => u.Id == uploadId && u.RunId == source.Id, ct);
-                sourceFile = Path.Combine(workDir, $"restore-{runId}-download{Path.GetExtension(source.FilePath)}");
-                scratch.Add(sourceFile);
-                log.AppendLine($"downloading from {upload.Destination!.Name}");
-                await _destinations.DownloadAsync(upload.Destination, upload.RemoteRef!, sourceFile, ct);
-            }
-            else if (local != null && File.Exists(local) && !source.FileGone) sourceFile = local;
-            else throw new InvalidOperationException("The backup file is no longer on disk — pick a remote copy");
+            var sourceFile = await FetchAsync(db, source, options, workDir, runId, scratch, log, ct);
 
             // 2. Decrypt + decompress into a plain file
             var plain = Path.Combine(workDir, $"restore-{runId}.plain");
@@ -447,7 +524,7 @@ public class BackupRunner
                 cmd = RestoreCommandBuilder.Build(target, creds, containerFile, workDir);
                 var stderr = new StringBuilder();
                 using var stdout = new MemoryStream();
-                var code = await _docker.ExecAsync(containerId!, cmd.Argv, cmd.Env, stdout, stderr, ct);
+                var code = await _docker.ExecAsync(containerId!, cmd.Argv, cmd.Env, stdout, stderr, ct, await RunTagAsync(runId));
                 AppendOutput(log, stdout, stderr);
                 if (code != 0) throw new InvalidOperationException($"restore exited with code {code}: {LastLine(stderr)}");
             }
@@ -463,8 +540,7 @@ public class BackupRunner
         }
         catch (Exception e)
         {
-            run.Status = cancel.IsCancellationRequested ? RunStatus.Cancelled : RunStatus.Failed;
-            run.Error = cancel.IsCancellationRequested ? "Cancelled" : e is OperationCanceledException ? "Timed out" : e.Message;
+            SetFailure(run, e, cancel.IsCancellationRequested, "Timed out");
             if (e is not InvalidOperationException and not OperationCanceledException) _log.LogWarning(e, "Restore of {Target} failed", target.Name);
         }
         finally
@@ -482,6 +558,24 @@ public class BackupRunner
         run.Log = Truncate(log.ToString());
         await db.SaveChangesAsync(CancellationToken.None);
         await _notifier.NotifyAsync(target, run);
+    }
+
+    /// <summary>The backup file's local path — downloaded first when a remote copy is asked for.</summary>
+    private async Task<string> FetchAsync(
+        AppDbContext db, BackupRun source, RestoreOptions options, string workDir, long runId, List<string> scratch, StringBuilder log, CancellationToken ct)
+    {
+        if (options.FromUploadId is { } uploadId)
+        {
+            var upload = await db.Uploads.Include(u => u.Destination).FirstAsync(u => u.Id == uploadId && u.RunId == source.Id, ct);
+            var download = Path.Combine(workDir, $"restore-{runId}-download{Path.GetExtension(source.FilePath)}");
+            scratch.Add(download);
+            log.AppendLine($"downloading from {upload.Destination!.Name}");
+            await _destinations.DownloadAsync(upload.Destination, upload.RemoteRef!, download, ct);
+            return download;
+        }
+        var local = source.FilePath == null ? null : Path.Combine(_paths.Backups, source.FilePath);
+        if (local != null && File.Exists(local) && !source.FileGone) return local;
+        throw new InvalidOperationException("The backup file is no longer on disk — pick a remote copy");
     }
 
     private async Task PreparePlainAsync(
@@ -525,6 +619,198 @@ public class BackupRunner
             : input;
         await using var output = File.Create(plain);
         await decompressed.CopyToAsync(output, ct);
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    //  Restore check
+    // ════════════════════════════════════════════════════════════════
+
+    /// <summary>Queue a check of <paramref name="sourceRunId"/>'s file. Null when the target is busy.</summary>
+    public async Task<long?> StartVerifyAsync(long sourceRunId, RestoreOptions options)
+    {
+        using var scope = _scopes.CreateScope();
+        var source = await scope.ServiceProvider.GetRequiredService<AppDbContext>().Runs.AsNoTracking().FirstOrDefaultAsync(r => r.Id == sourceRunId)
+            ?? throw new KeyNotFoundException();
+        return await StartCoreAsync(source.TargetId,
+            new BackupRun { TargetId = source.TargetId, Kind = RunKind.Verify, Trigger = RunTrigger.Manual, SourceRunId = sourceRunId, FilePath = source.FilePath },
+            (runId, ct) => RunVerifyCoreAsync(runId, options, ct));
+    }
+
+    /// <summary>Why this target's backups cannot be verified without asking for anything, or null.</summary>
+    public string? VerifyUnsupportedReason(BackupTarget t, EncryptionKey? key) =>
+        VerifyPlans.UnsupportedReason(t)
+        ?? (t.Engine != Engine.Sqlite && !_docker.Configured ? "Verification needs Docker access." : null)
+        ?? (key is { Kind: KeyKind.Age, SecretProtected: null or "" } ? "ACopy has no private key for this database's encryption key, so it cannot read the backups." : null);
+
+    private async Task VerifyIfDueAsync(int targetId, long backupRunId, CancellationToken ct)
+    {
+        long verifyId;
+        using (var scope = _scopes.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var target = await db.Targets.AsNoTracking().Include(t => t.EncryptionKey).FirstAsync(t => t.Id == targetId, CancellationToken.None);
+            var backup = await db.Runs.AsNoTracking().FirstAsync(r => r.Id == backupRunId, CancellationToken.None);
+            if (target.VerifyEveryDays is not { } days || backup.Status != RunStatus.Succeeded || ct.IsCancellationRequested) return;
+            if (VerifyUnsupportedReason(target, target.EncryptionKey) is { } reason)
+            {
+                _log.LogWarning("Backups of {Name} are not verified: {Reason}", target.Name, reason);
+                return;
+            }
+            var last = await db.Runs.AsNoTracking().Where(r => r.TargetId == targetId && r.Kind == RunKind.Verify)
+                .OrderByDescending(r => r.Id).Select(r => (DateTimeOffset?)r.StartedAt).FirstOrDefaultAsync(CancellationToken.None);
+            // Some slack, so that a daily backup checked every 7 days is not checked every 8
+            if (last != null && DateTimeOffset.UtcNow - last < TimeSpan.FromDays(days) - TimeSpan.FromHours(6)) return;
+
+            var run = new BackupRun
+            {
+                TargetId = targetId, Kind = RunKind.Verify, Trigger = RunTrigger.Schedule, Status = RunStatus.Queued,
+                SourceRunId = backupRunId, FilePath = backup.FilePath, StartedAt = DateTimeOffset.UtcNow,
+            };
+            db.Runs.Add(run);
+            await db.SaveChangesAsync(CancellationToken.None);
+            verifyId = run.Id;
+        }
+        await RunVerifyCoreAsync(verifyId, new RestoreOptions(false, null, null), ct);
+    }
+
+    /// <summary>
+    /// Loads a backup into a throwaway container of the database's own image — no network, no mounts, limited memory —
+    /// and removes the container again. The real database is not touched.
+    /// </summary>
+    private async Task RunVerifyCoreAsync(long runId, RestoreOptions options, CancellationToken cancel)
+    {
+        using var scope = _scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var run = await db.Runs.FirstAsync(r => r.Id == runId);
+        var source = await db.Runs.AsNoTracking().FirstAsync(r => r.Id == run.SourceRunId);
+        var target = await db.Targets.AsNoTracking().FirstAsync(t => t.Id == run.TargetId);
+        run.Status = RunStatus.Running;
+        run.StartedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(CancellationToken.None);
+        if (Progress(target.Id) is { } progress) { progress.Reset(); progress.StartedAt = run.StartedAt; progress.ExpectedBytes = null; progress.Note = null; progress.Phase = "Verifying"; }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        timeout.CancelAfter(TimeSpan.FromMinutes(Math.Max(1, target.TimeoutMinutes) * 2));
+        var ct = timeout.Token;
+
+        var log = new StringBuilder();
+        var workDir = WorkDir();
+        var scratch = new List<string>();
+        var tag = await RunTagAsync(runId);
+        string? temporary = null;
+        try
+        {
+            if (VerifyPlans.UnsupportedReason(target) is { } reason) throw new InvalidOperationException(reason);
+
+            // The plain dump, its copy in the container and the loaded database exist side by side for a moment
+            var raw = source.RawBytes ?? (source.SizeBytes ?? 0) * 5;
+            var needed = raw * 3 + 300L * 1024 * 1024;
+            if (HealthMonitor.FreeSpace(workDir) is { } free && free < needed)
+                throw new InvalidOperationException($"Not enough disk space to check this backup: {Notifier.FormatSize(free)} free, about {Notifier.FormatSize(needed)} needed");
+
+            var sourceFile = await FetchAsync(db, source, options, workDir, runId, scratch, log, ct);
+            if (source.Sha256 != null && await HashAsync(sourceFile, ct) != source.Sha256)
+                throw new InvalidOperationException("The file is damaged: its contents no longer match the SHA-256 recorded when it was written");
+            var plain = Path.Combine(workDir, $"verify-{runId}.plain");
+            scratch.Add(plain);
+            await PreparePlainAsync(db, source, sourceFile, plain, options, workDir, scratch, log, ct);
+            log.AppendLine($"prepared {Notifier.FormatSize(new FileInfo(plain).Length)} of dump data");
+
+            if (target.Engine == Engine.Sqlite) await Task.Run(() => CheckSqlite(plain, log), ct);
+            else
+            {
+                if (!_docker.Configured) throw new InvalidOperationException("Verification needs Docker access");
+                var memory = Math.Max(256, _opt.VerifyMemoryMb) * 1024L * 1024;
+                if (HostLoad.Read() is { } host && host.MemAvailable < Math.Min(memory, 512L * 1024 * 1024))
+                    throw new InvalidOperationException($"Not enough free memory on the host to check this backup ({host})");
+
+                var original = await _docker.InspectAsync(target.ContainerName!, ct)
+                    ?? throw new InvalidOperationException($"Container '{target.ContainerName}' not found — its image is needed for the check");
+                var (creds, _) = await ResolveAsync(target, new StringBuilder(), ct);
+                const string name = "acopy-verify.dump";
+                var plan = VerifyPlans.Build(target, creds, original.Image, $"/tmp/{name}");
+                temporary = await _docker.RunTemporaryAsync(original.ImageId, $"acopy-verify-{tag.TrimEnd('.')}", tag, plan.Env, plan.Cmd, plan.Entrypoint, memory, ct);
+                log.AppendLine($"started a throwaway container of {original.Image} (no network, {Notifier.FormatSize(memory)} memory)");
+                if (plan.Ready != null) await WaitReadyAsync(temporary, plan, ct);
+
+                await _docker.PutFileAsync(temporary, plain, "/tmp", name, ct);
+                foreach (var f in scratch) TryDelete(f); // room for the database
+
+                var stderr = new StringBuilder();
+                using var stdout = new MemoryStream();
+                var code = await _docker.ExecAsync(temporary, plan.Load, plan.ExecEnv, target.Engine == Engine.Redis ? stdout : Stream.Null, stderr, ct);
+                AppendOutput(log, stdout, stderr);
+                if (await _docker.InspectAsync(temporary, ct) is not { Running: true })
+                    throw new InvalidOperationException($"The throwaway database stopped while loading — it may need more memory than {Notifier.FormatSize(memory)} (ACOPY_Backup__VerifyMemoryMb)");
+                var errors = plan.ErrorsInStderr ? VerifyPlans.PostgresErrors(stderr.ToString()) : [];
+                if (errors.Count > 0) throw new InvalidOperationException($"The backup did not load cleanly: {errors[0]}{(errors.Count > 1 ? $" (and {errors.Count - 1} more)" : "")}");
+                if (code != 0) throw new InvalidOperationException($"The backup did not load (exit code {code}): {LastLine(stderr)}");
+
+                if (plan.Count != null)
+                {
+                    using var count = new MemoryStream();
+                    if (await _docker.ExecAsync(temporary, plan.Count, plan.ExecEnv, count, new StringBuilder(), ct) == 0)
+                        log.AppendLine($"found {Encoding.UTF8.GetString(count.ToArray()).Trim()} after loading");
+                }
+            }
+
+            run.Status = RunStatus.Succeeded;
+            log.AppendLine($"{source.FilePath} (run #{source.Id}) restores correctly");
+        }
+        catch (Exception e)
+        {
+            SetFailure(run, e, cancel.IsCancellationRequested, "Timed out");
+            if (e is not InvalidOperationException and not OperationCanceledException) _log.LogWarning(e, "Restore check of {Target} failed", target.Name);
+        }
+        finally
+        {
+            foreach (var f in scratch) TryDelete(f);
+            if (temporary != null)
+            {
+                try { await _docker.RemoveTemporaryAsync(tag); }
+                catch (Exception e)
+                {
+                    log.AppendLine($"warning: the throwaway container could not be removed: {e.Message}");
+                    _log.LogWarning(e, "Throwaway container of run {RunId} could not be removed", runId);
+                }
+            }
+        }
+
+        run.FinishedAt = DateTimeOffset.UtcNow;
+        run.Log = Truncate(log.ToString());
+        await db.SaveChangesAsync(CancellationToken.None);
+        await _notifier.NotifyAsync(target, run);
+    }
+
+    private async Task WaitReadyAsync(string container, VerifyPlan plan, CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
+        while (true)
+        {
+            await Task.Delay(1000, ct);
+            if (await _docker.InspectAsync(container, ct) is not { Running: true })
+                throw new InvalidOperationException($"The throwaway database did not start: {LastLine(new StringBuilder(await _docker.LogsAsync(container, ct)))}");
+            var stderr = new StringBuilder();
+            long code;
+            try { code = await _docker.ExecAsync(container, plan.Ready!, plan.ExecEnv, Stream.Null, stderr, ct); }
+            catch (InvalidOperationException) { continue; } // stopped in between: the next round reports it
+            if (code == 0) return;
+            if (code is 126 or 127) throw new InvalidOperationException($"The image lacks a tool the check needs: {LastLine(stderr)}");
+            if (sw.Elapsed > TimeSpan.FromMinutes(3)) throw new InvalidOperationException($"The throwaway database was not ready after 3 minutes: {LastLine(stderr)}");
+        }
+    }
+
+    private static void CheckSqlite(string file, StringBuilder log)
+    {
+        using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = file, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        c.Open();
+        using var check = c.CreateCommand();
+        check.CommandText = "PRAGMA integrity_check(1)";
+        var result = check.ExecuteScalar() as string;
+        if (result != "ok") throw new InvalidOperationException($"The SQLite file is damaged: {result}");
+        using var count = c.CreateCommand();
+        count.CommandText = "select count(*) from sqlite_master where type = 'table'";
+        log.AppendLine($"integrity check passed, {count.ExecuteScalar()} tables");
     }
 
     private static async Task RunRestoreProcessAsync(RestoreCommand cmd, StringBuilder log, CancellationToken ct)
@@ -609,6 +895,7 @@ public class BackupRunner
             var c = await _docker.InspectAsync(t.ContainerName, ct) ?? throw new InvalidOperationException($"Container '{t.ContainerName}' not found");
             if (!c.Running) throw new InvalidOperationException($"Container '{t.ContainerName}' is not running");
             containerId = c.Id;
+            if (EngineCatalog.MemoryAdvice(t.Engine, c) is { } advice) log.AppendLine($"note: {advice}");
             FromContainerEnv(c);
         }
         else if (!string.IsNullOrWhiteSpace(t.ContainerName) && _docker.Configured && (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(password) || !string.IsNullOrWhiteSpace(t.PasswordEnv)))
@@ -681,7 +968,7 @@ public class BackupRunner
             else await proc.StandardOutput.BaseStream.CopyToAsync(Stream.Null, ct);
             await proc.WaitForExitAsync(ct);
         }
-        catch (OperationCanceledException)
+        catch // cancelled, or the output could not be written: do not leave the tool running
         {
             try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
             throw;
@@ -701,12 +988,13 @@ public class BackupRunner
     private static readonly int DumpNice =
         int.TryParse(Environment.GetEnvironmentVariable("NICE"), out var n) ? Math.Max(0, n) : 10;
 
-    private async Task ExecInContainerAsync(string containerId, DumpCommand cmd, Stream output, StringBuilder log, CancellationToken ct)
+    private async Task ExecInContainerAsync(string containerId, DumpCommand cmd, Stream output, StringBuilder log, string tag, CancellationToken ct)
     {
         var stderr = new StringBuilder();
         var argv = DumpCommandBuilder.LowPriority(cmd.Argv, DumpNice);
-        var code = await _docker.ExecAsync(containerId, argv, cmd.Env, output, stderr, ct);
-        log.Append(stderr);
+        long code;
+        try { code = await _docker.ExecAsync(containerId, argv, cmd.Env, output, stderr, ct, tag); }
+        finally { log.Append(stderr); }
         if (code != 0) throw new InvalidOperationException($"{(cmd.Argv[0] == "sh" ? "dump" : cmd.Argv[0])} exited with code {code}: {LastLine(stderr)}");
     }
 
@@ -749,7 +1037,7 @@ public class BackupRunner
         var keep = Math.Max(10, _opt.HistoryPerTarget);
         var cutoff = await db.Runs.Where(r => r.TargetId == targetId).OrderByDescending(r => r.Id).Skip(keep).Select(r => (long?)r.Id).FirstOrDefaultAsync();
         // Never drop the history row of a file that still exists — it is how the UI restores and downloads it
-        if (cutoff != null) await db.Runs.Where(r => r.TargetId == targetId && r.Id <= cutoff && (r.FileGone || r.FilePath == null || r.Kind == RunKind.Restore)).ExecuteDeleteAsync();
+        if (cutoff != null) await db.Runs.Where(r => r.TargetId == targetId && r.Id <= cutoff && (r.FileGone || r.FilePath == null || r.Kind != RunKind.Backup)).ExecuteDeleteAsync();
     }
 
     private static async Task<string> HashAsync(string path, CancellationToken ct)
@@ -780,6 +1068,8 @@ public class BackupRunner
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var interrupted = await db.Runs.AsNoTracking().Include(r => r.Target).Where(r => r.Status == RunStatus.Running).ToListAsync();
+        if (interrupted.Count > 0) _ = Task.Run(() => CleanUpAsync(interrupted)); // Docker may be slow to answer: start without waiting
         await db.Runs.Where(r => r.Status == RunStatus.Running || r.Status == RunStatus.Queued)
             .ExecuteUpdateAsync(s => s
                 .SetProperty(r => r.Status, RunStatus.Failed)
@@ -794,27 +1084,24 @@ public class BackupRunner
         foreach (var f in Directory.EnumerateFiles(_paths.Backups, BackupFiles.TempPrefix + "*", SearchOption.AllDirectories))
             if (BackupFiles.IsAcopyTemp(Path.GetFileName(f))) TryDelete(f);
     }
-}
 
-/// <summary>Counts bytes written through it (the uncompressed dump size).</summary>
-internal sealed class CountingStream(Stream inner) : Stream
-{
-    public long Written { get; private set; }
-    public override bool CanRead => false;
-    public override bool CanSeek => false;
-    public override bool CanWrite => true;
-    public override long Length => throw new NotSupportedException();
-    public override long Position { get => Written; set => throw new NotSupportedException(); }
-    public override void Flush() => inner.Flush();
-    public override Task FlushAsync(CancellationToken ct) => inner.FlushAsync(ct);
-    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-    public override void SetLength(long value) => throw new NotSupportedException();
-    public override void Write(byte[] buffer, int offset, int count) { inner.Write(buffer, offset, count); Written += count; }
-    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+    /// <summary>Stops dumps that outlived a crashed ACopy inside their containers, and removes its throwaway containers.</summary>
+    private async Task CleanUpAsync(List<BackupRun> interrupted)
     {
-        await inner.WriteAsync(buffer, ct);
-        Written += buffer.Length;
+        if (!_docker.Configured) return;
+        foreach (var r in interrupted)
+        {
+            try
+            {
+                var tag = await RunTagAsync(r.Id);
+                if (r.Kind == RunKind.Verify) await _docker.RemoveTemporaryAsync(tag);
+                else if (r.Target is { Mode: ExecutionMode.DockerExec, ContainerName: { } name }
+                         && await _docker.InspectAsync(name, CancellationToken.None) is { Running: true } c
+                         && await _docker.KillExecAsync(c.Id, tag) is { } problem)
+                    _log.LogWarning("Could not stop the tools of interrupted run {RunId} in {Container}: {Problem}", r.Id, name, problem);
+            }
+            catch (Exception e) { _log.LogWarning(e, "Cleaning up after interrupted run {RunId} failed", r.Id); }
+        }
     }
 }
 
